@@ -1,10 +1,19 @@
 # RIS | Reliable Internet Solutions
 
-**RIS is a commercial, multi-tenant SaaS platform for independent internet service providers.** It is designed so multiple ISPs can subscribe to RIS and operate separate customer, billing, router, staff, payment, voucher and branding workspaces. It is not a single-provider personal application.
+**RIS is a commercial, multi-tenant SaaS platform for independent internet service providers (ISPs), WISPs, and hotspot/PPPoE operators.** It provides a unified cloud control plane where multiple ISPs can subscribe to RIS and operate isolated workspaces for subscriber billing, mobile-money collections, voucher distribution, branded captive portals, MikroTik/RADIUS network orchestration, and reseller operations.
 
-Release **v1.0.0** is the first public RIS release, incorporating the accumulated v2.4.0 operations foundation, v2.5.0 deployment improvements and v2.6.0 payment-settlement/network-monitoring hardening. This release combines the unified RIS public website and workspace UI with a connected FastAPI backend, SQLite local mode, an optional PostgreSQL deployment, provider adapters, RouterOS API-SSL actions, a FreeRADIUS SQL provisioning path and a recurring maintenance worker.
+## Project Objective
 
-> **First-publication package:** See [INSTALLATION-GUIDE.md](INSTALLATION-GUIDE.md), [PUBLISHING-CHECKLIST.md](PUBLISHING-CHECKLIST.md), [SECURITY.md](SECURITY.md) and [RELEASE-NOTES-v1.0.0.md](RELEASE-NOTES-v1.0.0.md) before deploying.
+RIS is built to replace fragmented spreadsheets, manual router edits, and disconnected billing scripts with a single, security-first ISP operating system:
+
+- **Automated Revenue & Mobile-Money Collections:** Streamline prepaid and postpaid billing, recurring invoicing, voucher batching, and instant mobile-money/card checkout (Flutterwave, MTN MoMo, and extensible regional gateways) with idempotent, server-verified settlement.
+- **Zero-Touch Network & Captive Portal Orchestration:** Deliver customizable, branded Wi-Fi captive portals, automated MikroTik RouterOS API-SSL integration, FreeRADIUS SQL provisioning, live session visibility, and policy-driven expiry and suspension.
+- **Multi-Tenant SaaS & Reseller Scale:** Isolate each ISP in its own workspace with role-based staff permissions, agent/reseller commission tracking, a customer self-service portal, and a built-in SaaS subscription engine (plans, trials, grace windows, and dunning).
+- **Security-First Engineering:** Protect tenant credentials with at-rest Fernet encryption, dual-channel OTP onboarding, CSRF/CSP/rate-limit defenses, SSRF host validation, and a clear roadmap to PostgreSQL Row-Level Security (RLS) and full production observability.
+
+Release **v1.0.0** is the first public RIS release, incorporating the accumulated v2.4.0 operations foundation, v2.5.0 deployment improvements, v2.6.0 payment-settlement/network-monitoring hardening, and subsequent security hardening fixes. This release combines the unified RIS public website and workspace UI with a connected FastAPI backend, SQLite local mode, an optional PostgreSQL deployment, provider adapters, RouterOS API-SSL actions, a FreeRADIUS SQL provisioning path, and a recurring maintenance worker.
+
+> **First-publication package:** See [ROADMAP.md](ROADMAP.md), [INSTALLATION-GUIDE.md](INSTALLATION-GUIDE.md), [PUBLISHING-CHECKLIST.md](PUBLISHING-CHECKLIST.md), [SECURITY.md](SECURITY.md) and [RELEASE-NOTES-v1.0.0.md](RELEASE-NOTES-v1.0.0.md) before deploying.
 
 > **Release status: v1.0.0 initial public release / early access.** The application runs and its automated local test suite passes. It is not yet certified for production ISP operations. Real payment collection, live SMS/email, complete subscriber provisioning, RADIUS accounting/CoA, PPPoE lifecycle, refunds/reconciliation and production security validation still require implementation, credentials and end-to-end lab testing. Do not use this build to promise fully automated internet activation to paying customers until those items are verified.
 
@@ -69,7 +78,7 @@ This mode is for development and demonstrations only. Do not expose this develop
 
 ## 3. Public website and sign-in redesign (6 November 2026)
 
-The public RIS website has been rebuilt around the SaaS product itself. Its presentation takes inspiration from the clear product storytelling and dashboard preview patterns of various billing systems, and the ISP-specific operational positioning of formally worked ISP's, while using original RIS copy, layout and branding.
+The public RIS website is built around the multi-tenant SaaS product itself—combining clear product storytelling, interactive dashboard previews, and ISP-focused operational positioning with original RIS copy, layout, and branding.
 
 - Public journey: platform overview → capabilities → private ISP workspace setup → onboarding steps → security model → create workspace / sign in.
 - The public homepage does **not** display internet package catalogues, speed tiers, validity periods, voucher prices or ISP-specific service offers. Those are configured by each ISP after signing in.

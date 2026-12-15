@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -17,7 +18,11 @@ import re
 import secrets
 import smtplib
 import sqlite3
+import threading
+import time
 import uuid
+from collections import deque
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlparse
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -576,6 +581,56 @@ def csrf_check(request: Request) -> None:
         raise HTTPException(403, "Security token expired. Refresh the page and try again.")
 
 
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMIT_BUCKETS: dict[str, deque[float]] = {}
+
+
+def client_ip(request: Request) -> str:
+    return (request.client.host if request.client else "") or "unknown"
+
+
+def enforce_rate_limit(key: str, limit: int, window_seconds: int, detail: str = "Too many requests. Please wait and try again.") -> None:
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _RATE_LIMIT_LOCK:
+        bucket = _RATE_LIMIT_BUCKETS.setdefault(key, deque())
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            raise HTTPException(429, detail)
+        bucket.append(now)
+
+
+def validate_router_host(host: str) -> str:
+    cleaned = host.strip()
+    if not cleaned or len(cleaned) > 253:
+        raise HTTPException(400, "Enter a valid router hostname or IP address.")
+    if os.getenv("RIS_ALLOW_LOCAL_ROUTER_HOSTS", "false").lower() == "true":
+        return cleaned
+    lowered = cleaned.lower()
+    if lowered in ("localhost", "localhost.localdomain") or lowered.endswith(".localhost"):
+        raise HTTPException(400, "Loopback router hosts are not permitted.")
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", cleaned):
+            raise HTTPException(400, "Enter a valid router hostname or IP address.")
+        return cleaned
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        raise HTTPException(400, "Loopback, link-local, multicast, and unspecified router IPs are not permitted.")
+    return cleaned
+
+
+async def safe_json_body(request: Request) -> dict:
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON payload.")
+    if not isinstance(data, dict):
+        raise HTTPException(400, "JSON body must be an object.")
+    return data
+
+
 def current_user(request: Request) -> dict:
     sid = request.session.get("sid")
     if not sid:
@@ -808,6 +863,14 @@ async def security_headers(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "img-src 'self' data:; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "script-src 'self' 'unsafe-inline'; "
+        "frame-ancestors 'none'"
+    )
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
     return response
@@ -956,23 +1019,30 @@ def register_customer_verify(request: Request, data: dict):
 def login(request: Request, data: dict):
     csrf_check(request)
     login_identifier = str(data.get("email", data.get("username", ""))).strip()
+    ip = client_ip(request)
+    enforce_rate_limit(f"login:ip:{ip}", 30, 300, "Too many sign-in attempts from this network. Wait a few minutes.")
+    enforce_rate_limit(f"login:id:{ip}:{login_identifier.lower()}", 10, 300, "Too many sign-in attempts. Wait a few minutes and try again.")
     email = normalize_email(login_identifier)
     password = str(data.get("password", ""))
     tenant_slug = slugify(str(data.get("tenant_slug", ""))) if data.get("tenant_slug") else ""
     with db_conn() as conn:
         if tenant_slug:
-            tenant = conn.execute("SELECT id FROM tenants WHERE slug=?", (tenant_slug,)).fetchone()
+            tenant = conn.execute("SELECT id,status FROM tenants WHERE slug=?", (tenant_slug,)).fetchone()
             if not tenant:
                 raise HTTPException(401, "Workspace not found. Check the ISP workspace name.")
             row = conn.execute("SELECT * FROM users WHERE tenant_id=? AND lower(email)=?", (tenant["id"], email)).fetchone()
         elif "@" in email:
             row = conn.execute("SELECT * FROM users WHERE tenant_id IS NULL AND lower(email)=?", (email,)).fetchone()
+            tenant = None
         else:
             # The platform owner may sign in with the configured display name.
             # ISP staff and customers must continue using their email + workspace.
             row = conn.execute("SELECT * FROM users WHERE tenant_id IS NULL AND role='platform_admin' AND lower(full_name)=lower(?)", (login_identifier,)).fetchone()
+            tenant = None
         if not row or not verify_password(password, row["password_hash"]) or row["status"] != "active":
             raise HTTPException(401, "Email, password or workspace is incorrect.")
+        if row["tenant_id"] and tenant and tenant["status"] not in ("active", "trial", "past_due"):
+            raise HTTPException(403, "This ISP workspace is suspended. Contact its administrator.")
         create_session(request, conn, row["id"])
         audit(conn, dict(row), "login", "user", row["id"])
     return {"success": True, "user": safe_user(row)}
@@ -1148,8 +1218,15 @@ def update_tenant_settings(request: Request, data: dict, user: dict = Depends(ne
     tid = tenant_user(user)
     allowed = {"brand_name", "brand_primary", "custom_domain", "name"}
     fields = {k: str(data[k]).strip() for k in allowed if k in data}
+    if "name" in fields and len(fields["name"]) < 2:
+        raise HTTPException(400, "ISP business name must contain at least two characters.")
+    if "brand_name" in fields and fields["brand_name"] and len(fields["brand_name"]) < 2:
+        raise HTTPException(400, "Brand name must contain at least two characters.")
     if "brand_primary" in fields and not re.fullmatch(r"#[0-9a-fA-F]{6}", fields["brand_primary"]):
         raise HTTPException(400, "Brand colour must be a six-digit hex colour.")
+    if "custom_domain" in fields and fields["custom_domain"]:
+        if not re.fullmatch(r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}", fields["custom_domain"]):
+            raise HTTPException(400, "Custom domain must be a valid hostname (for example portal.example.com).")
     if not fields:
         raise HTTPException(400, "No settings supplied.")
     with db_conn() as conn:
@@ -1327,9 +1404,27 @@ def update_package(package_id: str, request: Request, data: dict, user: dict = D
     csrf_check(request)
     tid = tenant_user(user)
     allowed = {"name", "active", "validity_hours", "data_limit_mb", "speed_down_kbps", "speed_up_kbps", "device_limit", "price_minor"}
-    fields = {k: data[k] for k in allowed if k in data}
-    if not fields:
+    raw = {k: data[k] for k in allowed if k in data}
+    if not raw:
         raise HTTPException(400, "No package fields supplied.")
+    fields: dict[str, Any] = {}
+    if "name" in raw:
+        name = str(raw["name"]).strip()
+        if len(name) < 2:
+            raise HTTPException(400, "Package name must contain at least two characters.")
+        fields["name"] = name[:120]
+    if "active" in raw:
+        fields["active"] = 1 if bool(raw["active"]) else 0
+    int_mins = {"price_minor": 0, "validity_hours": 1, "data_limit_mb": 0, "speed_down_kbps": 0, "speed_up_kbps": 0, "device_limit": 1}
+    for key, minimum in int_mins.items():
+        if key in raw:
+            try:
+                val = int(raw[key])
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"{key} must be an integer.")
+            if val < minimum:
+                raise HTTPException(400, f"{key} must be at least {minimum}.")
+            fields[key] = val
     with db_conn() as conn:
         cur = conn.execute("UPDATE packages SET " + ",".join(f"{k}=?" for k in fields) + " WHERE id=? AND tenant_id=?", [*fields.values(), package_id, tid])
         if not cur.rowcount:
@@ -1385,7 +1480,7 @@ def list_routers(user: dict = Depends(need_roles("owner", "admin", "network_admi
 def add_router(request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin", "network_admin"))):
     csrf_check(request)
     tid = tenant_user(user)
-    name, host = str(data.get("name", "")).strip(), str(data.get("host", "")).strip()
+    name, host = str(data.get("name", "")).strip(), validate_router_host(str(data.get("host", "")))
     try:
         port = int(data.get("api_port", 8729))
     except (TypeError, ValueError):
@@ -1426,6 +1521,7 @@ def save_router_credentials(router_id: str, request: Request, data: dict, user: 
 
 
 def router_api_connection(router: dict, secrets_data: dict):
+    validate_router_host(str(router["host"]))
     try:
         import routeros_api
     except ImportError as exc:
@@ -1835,6 +1931,7 @@ def public_captive_portal(tenant_slug: str):
 @app.post("/api/public/portal/{tenant_slug}/purchase")
 def public_portal_purchase(tenant_slug: str, request: Request, data: dict):
     csrf_check(request)
+    enforce_rate_limit(f"portal_buy:{client_ip(request)}:{tenant_slug}", 15, 300, "Too many portal checkout attempts. Please wait a few minutes.")
     if ENVIRONMENT == "production" or PAYMENT_MODE != "demo":
         raise HTTPException(403, "Public demo checkout is disabled. Use the configured live payment checkout.")
     name = str(data.get("name", "")).strip()[:120]
@@ -1879,6 +1976,9 @@ def public_portal_demo_confirm(tenant_slug: str, payment_id: str, request: Reque
             return {"success": True, "status": "paid", "message": "This trial checkout was already completed."}
         if datetime.fromisoformat(row["expires_at"]) < datetime.now(timezone.utc):
             raise HTTPException(410, "This trial checkout expired. Start again.")
+        claim = conn.execute("UPDATE portal_demo_orders SET redeemed_at=? WHERE payment_id=? AND redeemed_at IS NULL", (now_iso(), payment_id))
+        if claim.rowcount != 1:
+            return {"success": True, "status": "paid", "message": "This trial checkout was already completed."}
         conn.execute("UPDATE payments SET status='paid',paid_at=? WHERE id=? AND status='pending'", (now_iso(), payment_id))
         conn.execute("UPDATE invoices SET status='paid' WHERE id=?", (row["invoice_id"],))
         invoice = conn.execute("SELECT customer_id,package_id FROM invoices WHERE id=? AND tenant_id=?", (row["invoice_id"], row["tenant_id"])).fetchone()
@@ -1890,7 +1990,6 @@ def public_portal_demo_confirm(tenant_slug: str, payment_id: str, request: Reque
         # Trial mode deliberately does not create RADIUS credentials or touch a router.
         session_id = new_id("PSN")
         conn.execute("INSERT INTO portal_sessions(id,tenant_id,customer_id,subscription_id,source,status,started_at,expires_at) VALUES(?,?,?,?,'trial_simulation','active',?,?)", (session_id,row["tenant_id"],invoice["customer_id"],sub_id,starts.isoformat(),expires.isoformat()))
-        conn.execute("UPDATE portal_demo_orders SET redeemed_at=? WHERE payment_id=?", (now_iso(), payment_id))
         audit(conn, None, "trial_portal_purchase_confirmed", "subscription", sub_id, {"tenant_id": row["tenant_id"], "payment_id": payment_id})
     return {"success": True, "status": "paid", "subscription_id": sub_id, "session_id": session_id, "expires_at": expires.isoformat(), "message": "TRIAL SIMULATION: package activated in the RIS test database. No real payment was made and no router or RADIUS server was changed."}
 
@@ -1898,6 +1997,7 @@ def public_portal_demo_confirm(tenant_slug: str, payment_id: str, request: Reque
 @app.post("/api/public/portal/{tenant_slug}/redeem-voucher")
 def public_portal_redeem_voucher(tenant_slug: str, request: Request, data: dict):
     csrf_check(request)
+    enforce_rate_limit(f"portal_voucher:{client_ip(request)}:{tenant_slug}", 10, 300, "Too many voucher attempts. Please wait a few minutes.")
     if ENVIRONMENT == "production" or PAYMENT_MODE != "demo":
         raise HTTPException(403, "Live voucher authentication is not enabled until router/RADIUS provisioning is configured and verified.")
     code = re.sub(r"[^A-Za-z0-9-]", "", str(data.get("code", "")).strip()).upper()
@@ -1915,10 +2015,12 @@ def public_portal_redeem_voucher(tenant_slug: str, request: Request, data: dict)
             conn.execute("UPDATE vouchers SET status='expired' WHERE code=? AND tenant_id=?", (code, tenant["id"]))
             raise HTTPException(410, "This voucher has expired.")
         customer_id = new_id("CUS"); stamp=now_iso(); sub_id=new_id("SUB")
+        claim = conn.execute("UPDATE vouchers SET status='used',redeemed_by=? WHERE code=? AND tenant_id=? AND status='unused'", (customer_id,code,tenant["id"]))
+        if claim.rowcount != 1:
+            raise HTTPException(409, "Voucher has already been redeemed.")
         conn.execute("INSERT INTO customers(id,tenant_id,name,email,phone,status,service_type,package_id,created_at) VALUES(?,?,?,'','','active',?,?,?)", (customer_id,tenant["id"],name,voucher["service_type"],voucher["package_id"],stamp))
         starts=datetime.now(timezone.utc); expires=starts+timedelta(hours=int(voucher["validity_hours"]))
         conn.execute("INSERT INTO subscriptions(id,tenant_id,customer_id,package_id,status,starts_at,expires_at,data_limit_mb,data_used_mb,created_at) VALUES(?,?,?,?,'active',?,?,?,0,?)", (sub_id,tenant["id"],customer_id,voucher["package_id"],starts.isoformat(),expires.isoformat(),voucher["data_limit_mb"],stamp))
-        conn.execute("UPDATE vouchers SET status='used',redeemed_by=? WHERE code=? AND tenant_id=? AND status='unused'", (customer_id,code,tenant["id"]))
         conn.execute("UPDATE customers SET package_id=? WHERE id=? AND tenant_id=?", (voucher["package_id"],customer_id,tenant["id"]))
         session_id=new_id("PSN")
         conn.execute("INSERT INTO portal_sessions(id,tenant_id,customer_id,subscription_id,source,status,started_at,expires_at) VALUES(?,?,?,?,'voucher_trial','active',?,?)", (session_id,tenant["id"],customer_id,sub_id,starts.isoformat(),expires.isoformat()))
@@ -2115,7 +2217,7 @@ async def flutterwave_platform_webhook(request: Request):
     signature = request.headers.get("verif-hash", "")
     if not expected or not signature or not hmac.compare_digest(expected, signature):
         raise HTTPException(401, "Invalid RIS platform payment signature.")
-    body = await request.json()
+    body = await safe_json_body(request)
     transaction_id = str((body.get("data") or {}).get("id", ""))
     tx_ref = str((body.get("data") or {}).get("tx_ref", ""))
     secret = os.getenv("RIS_PLATFORM_FLW_SECRET_KEY", "").strip()
@@ -2128,7 +2230,12 @@ async def flutterwave_platform_webhook(request: Request):
         platform_payment = conn.execute("SELECT p.*,i.id invoice_id,i.tenant_id FROM platform_payments p JOIN platform_invoices i ON i.id=p.invoice_id WHERE p.reference=?", (tx_ref,)).fetchone()
         if not platform_payment:
             return {"success": True, "ignored": True}
-        if verified.get("status") != "successful" or verified.get("tx_ref") != tx_ref or int(float(verified.get("amount", 0))) != int(platform_payment["amount"]) or str(verified.get("currency", "")).upper() != platform_payment["currency"]:
+        try:
+            verified_amount = Decimal(str(verified.get("amount", "")))
+            expected_amount = Decimal(str(platform_payment["amount"]))
+        except InvalidOperation:
+            raise HTTPException(400, "Verified RIS subscription payment amount is invalid.")
+        if verified.get("status") != "successful" or verified.get("tx_ref") != tx_ref or verified_amount != expected_amount or str(verified.get("currency", "")).upper() != platform_payment["currency"]:
             raise HTTPException(400, "Verified RIS subscription payment does not match the invoice.")
         conn.execute("UPDATE platform_payments SET status='paid',paid_at=? WHERE id=?", (now_iso(), platform_payment["id"]))
         platform_invoice_paid(conn, platform_payment["invoice_id"], "flutterwave", transaction_id)
@@ -2232,7 +2339,10 @@ def public_base_url(request: Request) -> str:
     configured = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
     if configured:
         return configured
-    return str(request.base_url).rstrip("/")
+    origin = f"{request.url.scheme}://{request.url.netloc}".rstrip("/")
+    if origin in allowed_origins or (ENVIRONMENT != "production" and request.url.hostname in ("127.0.0.1", "localhost", "testserver")):
+        return origin
+    raise HTTPException(400, "Untrusted host header. Configure PUBLIC_BASE_URL.")
 
 
 def verify_flutterwave_transaction(secret_key: str, transaction_id: str, payment: dict) -> dict:
@@ -2241,8 +2351,11 @@ def verify_flutterwave_transaction(secret_key: str, transaction_id: str, payment
     response.raise_for_status()
     body = response.json()
     data = body.get("data") or {}
-    expected_amount = int(payment["amount_minor"])
-    actual_amount = int(float(data.get("amount", 0))) if data.get("amount") is not None else -1
+    expected_amount = Decimal(str(payment["amount_minor"]))
+    try:
+        actual_amount = Decimal(str(data.get("amount"))) if data.get("amount") is not None else Decimal("-1")
+    except InvalidOperation:
+        actual_amount = Decimal("-1")
     if body.get("status") != "success" or data.get("status") != "successful":
         raise HTTPException(400, "Flutterwave has not confirmed a successful payment.")
     if str(data.get("tx_ref", "")) != str(payment["reference"]):
@@ -2274,8 +2387,13 @@ def verify_mtn_payment(secrets_data: dict, config: dict, attempt: dict, payment:
         return {"status": str(data.get("status", "PENDING")).lower(), "data": data}
     if str(data.get("externalId", "")) != str(payment["reference"]):
         raise HTTPException(400, "MTN transaction reference does not match this RIS payment.")
-    if data.get("amount") is not None and int(float(data["amount"])) != int(payment["amount_minor"]):
-        raise HTTPException(400, "MTN payment amount does not match this RIS invoice.")
+    if data.get("amount") is not None:
+        try:
+            actual_mtn = Decimal(str(data["amount"]))
+        except InvalidOperation:
+            raise HTTPException(400, "MTN payment amount is invalid.")
+        if actual_mtn != Decimal(str(payment["amount_minor"])):
+            raise HTTPException(400, "MTN payment amount does not match this RIS invoice.")
     if data.get("currency") and str(data["currency"]).upper() != str(payment["currency"]).upper():
         raise HTTPException(400, "MTN payment currency does not match this RIS invoice.")
     return {"status": "successful", "data": data}
@@ -2435,7 +2553,7 @@ def verify_flutterwave_return(request: Request, data: dict, user: dict = Depends
 @app.post("/api/webhooks/flutterwave/{tenant_slug}")
 async def flutterwave_webhook(tenant_slug: str, request: Request):
     signature = request.headers.get("verif-hash", "")
-    body = await request.json()
+    body = await safe_json_body(request)
     transaction_id = str((body.get("data") or {}).get("id", ""))
     tx_ref = str((body.get("data") or {}).get("tx_ref", ""))
     with db_conn() as conn:
@@ -2460,7 +2578,7 @@ async def flutterwave_webhook(tenant_slug: str, request: Request):
 async def mtn_webhook(tenant_slug: str, request: Request, reference_id: str = ""):
     # MTN callbacks are treated as notifications only. RIS independently queries
     # MTN's status endpoint and validates amount/currency/externalId before activation.
-    body = await request.json()
+    body = await safe_json_body(request)
     reference_id = reference_id or str(body.get("referenceId", ""))
     with db_conn() as conn:
         tenant = conn.execute("SELECT id FROM tenants WHERE slug=?", (slugify(tenant_slug),)).fetchone()

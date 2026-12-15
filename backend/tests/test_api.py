@@ -17,6 +17,11 @@ import app as ris
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(ris, "DB_PATH", str(tmp_path / "ris-test.db"))
+    monkeypatch.setattr(ris, "BOOTSTRAP_EMAIL", "test-admin@ris.local")
+    monkeypatch.setattr(ris, "BOOTSTRAP_ADMIN_NAME", "Maurice Arinde")
+    monkeypatch.setattr(ris, "BOOTSTRAP_PASSWORD", "Test!AdminPassphrase2026")
+    monkeypatch.setattr(ris, "PASSWORD_PEPPER", "test-password-pepper")
+    monkeypatch.setattr(ris, "OTP_PEPPER", "test-otp-pepper")
     with TestClient(ris.app) as test_client:
         yield test_client
 
@@ -623,3 +628,84 @@ def test_platform_customer_console_is_platform_admin_only(client):
     denied = client.get("/api/platform/customers")
     assert denied.status_code == 403
     assert client.get("/super-admin").status_code == 200
+
+
+def test_security_ssrf_router_host_blocked(client):
+    register_isp(client, "ssrf-net", "owner@ssrf.test", "+256700009030")
+    h = csrf(client)
+    for bad_host in ("127.0.0.1", "localhost", "169.254.169.254", "0.0.0.0", "::1"):
+        resp = client.post("/api/routers", headers=h, json={"name": "Bad Router", "host": bad_host, "api_port": 8729})
+        assert resp.status_code == 400, f"Expected 400 for {bad_host}, got {resp.status_code}"
+    ok = client.post("/api/routers", headers=h, json={"name": "Lab Router", "host": "10.10.0.1", "api_port": 8729})
+    assert ok.status_code == 200
+
+
+def test_security_package_and_settings_validation(client):
+    register_isp(client, "val-net", "owner@val.test", "+256700009040")
+    h = csrf(client)
+    pkg_id = client.get("/api/packages").json()["items"][0]["id"]
+    assert client.patch(f"/api/packages/{pkg_id}", headers=h, json={"price_minor": -500}).status_code == 400
+    assert client.patch(f"/api/packages/{pkg_id}", headers=h, json={"validity_hours": 0}).status_code == 400
+    assert client.patch(f"/api/packages/{pkg_id}", headers=h, json={"device_limit": 0}).status_code == 400
+    assert client.patch("/api/tenant/settings", headers=h, json={"name": ""}).status_code == 400
+    assert client.patch("/api/tenant/settings", headers=h, json={"custom_domain": "not a domain!"}).status_code == 400
+    assert client.patch("/api/tenant/settings", headers=h, json={"custom_domain": "portal.valnet.ug"}).status_code == 200
+
+
+def test_security_csp_header_and_webhook_json_safety(client):
+    home = client.get("/")
+    assert home.status_code == 200
+    assert "Content-Security-Policy" in home.headers
+    bad_flw = client.post("/api/webhooks/flutterwave/demo-isp", content="not-json", headers={"Content-Type": "application/json"})
+    assert bad_flw.status_code == 400
+    bad_mtn = client.post("/api/webhooks/mtn/demo-isp", content="not-json", headers={"Content-Type": "application/json"})
+    assert bad_mtn.status_code == 400
+
+
+def test_security_login_rate_limit(client):
+    ris._RATE_LIMIT_BUCKETS.clear()
+    register_isp(client, "ratelimit-net", "owner@ratelimit.test", "+256700009050")
+    client.post("/api/auth/logout", headers=csrf(client), json={})
+    h = csrf(client)
+    for _ in range(10):
+        resp = client.post("/api/auth/login", headers=h, json={
+            "email": "owner@ratelimit.test", "tenant_slug": "ratelimit-net", "password": "WrongPassword123!",
+        })
+        assert resp.status_code == 401
+    blocked = client.post("/api/auth/login", headers=h, json={
+        "email": "owner@ratelimit.test", "tenant_slug": "ratelimit-net", "password": "WrongPassword123!",
+    })
+    assert blocked.status_code == 429
+    ris._RATE_LIMIT_BUCKETS.clear()
+
+
+def test_security_suspended_tenant_cannot_login(client):
+    ris._RATE_LIMIT_BUCKETS.clear()
+    reg = register_isp(client, "susp-net", "owner@susp.test", "+256700009060")
+    tenant_id = reg["tenant"]["id"]
+    admin = TestClient(ris.app)
+    assert admin.post("/api/auth/login", headers=csrf(admin), json={
+        "email": "Maurice Arinde", "password": "Test!AdminPassphrase2026",
+    }).status_code == 200
+    assert admin.patch(f"/api/platform/tenants/{tenant_id}/status", headers=csrf(admin), json={"status": "suspended"}).status_code == 200
+
+    user_client = TestClient(ris.app)
+    denied = user_client.post("/api/auth/login", headers=csrf(user_client), json={
+        "email": "owner@susp.test", "tenant_slug": "susp-net", "password": "Test!Passphrase2026",
+    })
+    assert denied.status_code == 403
+
+
+def test_security_host_header_injection_blocked(client, monkeypatch):
+    monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
+    from starlette.requests import Request
+    scope = {
+        "type": "http", "method": "POST", "path": "/api/payments/PAY-1/checkout",
+        "headers": [(b"host", b"evil.attacker.example")],
+        "scheme": "https", "server": ("evil.attacker.example", 443),
+    }
+    req = Request(scope)
+    with pytest.raises(ris.HTTPException) as exc:
+        ris.public_base_url(req)
+    assert exc.value.status_code == 400
+
