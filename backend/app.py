@@ -64,6 +64,7 @@ COOKIE_SECURE = (
 BOOTSTRAP_EMAIL = os.getenv("RIS_BOOTSTRAP_ADMIN_EMAIL", "admin@example.com").strip().lower()
 BOOTSTRAP_ADMIN_NAME = os.getenv("RIS_BOOTSTRAP_ADMIN_NAME", "Maurice Arinde").strip() or "RIS Platform Administrator"
 BOOTSTRAP_PASSWORD = os.getenv("RIS_BOOTSTRAP_ADMIN_PASSWORD", "")
+BOOTSTRAP_PASSWORD_HASH = os.getenv("RIS_BOOTSTRAP_ADMIN_PASSWORD_HASH", "")
 APP_SECRET = os.getenv("RIS_SECRET_KEY", "")
 PASSWORD_PEPPER = os.getenv("RIS_PASSWORD_PEPPER", "")
 OTP_PEPPER = os.getenv("RIS_OTP_PEPPER", "")
@@ -480,13 +481,14 @@ def init_db() -> None:
                     end = tenant["trial_ends_at"] or (datetime.now(timezone.utc) + timedelta(days=14)).isoformat()
                     conn.execute("INSERT INTO tenant_subscriptions(id,tenant_id,plan_code,status,billing_cycle,period_start,period_end,trial_ends_at,next_invoice_at,created_at,updated_at) VALUES(?,?, 'starter','trial','monthly',?,?,?,?,?,?)",
                                  (new_id("SAS"), tenant["id"], start, end, end, end, now_iso(), now_iso()))
-            if BOOTSTRAP_PASSWORD and not conn.execute("SELECT 1 FROM users WHERE role='platform_admin' LIMIT 1").fetchone():
+            if (BOOTSTRAP_PASSWORD or BOOTSTRAP_PASSWORD_HASH) and not conn.execute("SELECT 1 FROM users WHERE role='platform_admin' LIMIT 1").fetchone():
                 user_id = new_id("USR")
+                password_hash = BOOTSTRAP_PASSWORD_HASH or hash_password(BOOTSTRAP_PASSWORD)
                 conn.execute(
                     "INSERT INTO users(id,tenant_id,full_name,email,phone,password_hash,role,status,created_at) VALUES(?,NULL,?,?,?,?,?,'active',?)",
-                    (user_id, BOOTSTRAP_ADMIN_NAME, BOOTSTRAP_EMAIL, "", hash_password(BOOTSTRAP_PASSWORD), "platform_admin", now_iso()),
+                    (user_id, BOOTSTRAP_ADMIN_NAME, BOOTSTRAP_EMAIL, "", password_hash, "platform_admin", now_iso()),
                 )
-            elif BOOTSTRAP_PASSWORD:
+            elif BOOTSTRAP_PASSWORD or BOOTSTRAP_PASSWORD_HASH:
                 # Migrate the previous generated bootstrap display name once, while
                 # preserving any custom name an operator has already chosen.
                 conn.execute("UPDATE users SET full_name=? WHERE role='platform_admin' AND lower(email)=? AND full_name='RIS Platform Administrator'", (BOOTSTRAP_ADMIN_NAME, BOOTSTRAP_EMAIL))

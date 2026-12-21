@@ -1,8 +1,10 @@
 """Create a local .env with strong random keys and the initial RIS platform admin."""
 from pathlib import Path
 import secrets
-import string
 import base64
+import getpass
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 HERE = Path(__file__).resolve().parent
 ENV = HERE / ".env"
@@ -11,14 +13,6 @@ EXAMPLE = HERE / ".env.example"
 
 def random_secret(n=64):
     return secrets.token_urlsafe(n)
-
-
-def random_password(length=24):
-    alphabet = string.ascii_letters + string.digits + "!@#$%^&*()-_=+"
-    while True:
-        value = ''.join(secrets.choice(alphabet) for _ in range(length))
-        if any(c.islower() for c in value) and any(c.isupper() for c in value) and any(c.isdigit() for c in value) and any(c in "!@#$%^&*()-_=+" for c in value):
-            return value
 
 
 def main():
@@ -42,27 +36,33 @@ def main():
         admin_name = ""
     admin_name = admin_name or "Maurice Arinde"
     content = content.replace("RIS_BOOTSTRAP_ADMIN_NAME=Maurice Arinde", "RIS_BOOTSTRAP_ADMIN_NAME=" + admin_name.replace("\n", " ").strip())
+    try:
+        bootstrap_password = getpass.getpass("Initial RIS platform administrator password (at least 12 characters): ")
+    except EOFError:
+        bootstrap_password = ""
+    if len(bootstrap_password) < 12:
+        raise SystemExit("Please provide an initial administrator password of at least 12 characters.")
+    password_pepper = random_secret()
+    password_salt = secrets.token_hex(16)
+    password_digest = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=password_salt.encode("ascii"),
+        iterations=310_000,
+    ).derive((bootstrap_password + password_pepper).encode("utf-8")).hex()
+    password_hash = f"pbkdf2_sha256${password_salt}${password_digest}"
     replacements = {
         "GENERATE_A_RANDOM_SECRET": random_secret(),
-        "GENERATE_A_DIFFERENT_RANDOM_SECRET": random_secret(),
+        "GENERATE_A_DIFFERENT_RANDOM_SECRET": password_pepper,
         "GENERATE_ANOTHER_RANDOM_SECRET": random_secret(),
         "GENERATE_A_FERNET_KEY": base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii"),
         "GENERATE_A_POSTGRES_PASSWORD": random_secret(36),
-        "GENERATE_A_STRONG_PASSWORD": random_password(),
+        "GENERATE_A_BOOTSTRAP_PASSWORD_HASH": password_hash,
     }
     for old, new in replacements.items():
         content = content.replace(old, new)
-    # Single-quote the generated bootstrap password so dotenv/Compose preserve
-    # special characters such as $, # and % without interpolation.
-    content = content.replace(
-        "RIS_BOOTSTRAP_ADMIN_PASSWORD=" + replacements["GENERATE_A_STRONG_PASSWORD"],
-        "RIS_BOOTSTRAP_ADMIN_PASSWORD='" + replacements["GENERATE_A_STRONG_PASSWORD"] + "'",
-    )
     ENV.write_text(content, encoding="utf-8")
     print("RIS local configuration created.")
-    admin_email = next((line.split("=", 1)[1].strip() for line in content.splitlines() if line.startswith("RIS_BOOTSTRAP_ADMIN_EMAIL=")), "admin@example.com")
-    print(f"Platform administrator: {admin_name} ({admin_email})")
-    print("The initial password is saved in this private .env file as RIS_BOOTSTRAP_ADMIN_PASSWORD.")
     print("Local OTP preview and simulated payments are enabled for development only.")
     print("A separate Fernet key was generated for encrypted provider/router credentials.")
     print("A PostgreSQL password was generated for the Docker Compose deployment.")

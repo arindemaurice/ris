@@ -2,6 +2,8 @@
 import os
 import subprocess
 import sys
+import hashlib
+import hmac
 from pathlib import Path
 
 
@@ -15,7 +17,7 @@ def test_setup_template_is_included_and_generates_private_secrets(tmp_path):
     completed = subprocess.run(
         [sys.executable, "setup.py"],
         cwd=target,
-        input="admin@ris.example\nRIS Release Admin\n",
+        input="admin@ris.example\nRIS Release Admin\nTest!AdminPassphrase2026\n",
         text=True,
         capture_output=True,
         check=True,
@@ -29,8 +31,20 @@ def test_setup_template_is_included_and_generates_private_secrets(tmp_path):
     assert "RIS_PASSWORD_PEPPER=" in env_text
     assert "RIS_OTP_PEPPER=" in env_text
     assert "RIS_CREDENTIALS_KEY=" in env_text
-    assert "RIS_BOOTSTRAP_ADMIN_PASSWORD='" in env_text
-    assert "initial password is saved" in completed.stdout.lower()
+    assert "RIS_BOOTSTRAP_ADMIN_PASSWORD_HASH=pbkdf2_sha256$" in env_text
+    assert "RIS_BOOTSTRAP_ADMIN_PASSWORD=" not in env_text
+    assert "Test!AdminPassphrase2026" not in env_text
+    assert "Test!AdminPassphrase2026" not in completed.stdout
+    env_values = dict(line.split("=", 1) for line in env_text.splitlines() if "=" in line)
+    password = "Test!AdminPassphrase2026"
+    _, salt, expected = env_values["RIS_BOOTSTRAP_ADMIN_PASSWORD_HASH"].split("$", 2)
+    actual = hashlib.pbkdf2_hmac(
+        "sha256",
+        (password + env_values["RIS_PASSWORD_PEPPER"]).encode("utf-8"),
+        salt.encode("ascii"),
+        310_000,
+    ).hex()
+    assert hmac.compare_digest(actual, expected)
 
 
 def test_setup_does_not_overwrite_existing_environment(tmp_path):
