@@ -25,6 +25,7 @@ services:
       RIS_ENV: production
       RIS_DEV_SHOW_OTP: "false"
       RIS_PAYMENT_MODE: live
+      RIS_COOKIE_SECURE: "${RIS_COOKIE_SECURE:-false}"
       HOST: 0.0.0.0
       PORT: 8000
       DATABASE_URL: postgresql://ris:${POSTGRES_PASSWORD}@db:5432/ris

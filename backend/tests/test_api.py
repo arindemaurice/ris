@@ -22,6 +22,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(ris, "BOOTSTRAP_PASSWORD", "Test!AdminPassphrase2026")
     monkeypatch.setattr(ris, "PASSWORD_PEPPER", "test-password-pepper")
     monkeypatch.setattr(ris, "OTP_PEPPER", "test-otp-pepper")
+    ris._RATE_LIMIT_BUCKETS.clear()
     with TestClient(ris.app) as test_client:
         yield test_client
 
@@ -709,3 +710,321 @@ def test_security_host_header_injection_blocked(client, monkeypatch):
         ris.public_base_url(req)
     assert exc.value.status_code == 400
 
+
+
+def test_security_demo_confirm_role_and_platform_idempotency(client):
+    register_isp(client, "sec-s1", "owner@sec-s1.test", "+256700010001")
+    h = csrf(client)
+    # Create a support staff member and verify they cannot confirm payments.
+    staff = client.post("/api/staff", headers=h, json={
+        "full_name": "Support Staff", "email": "sup@sec-s1.test", "phone": "+256700010002",
+        "role": "support", "password": "Test!Passphrase2026",
+    })
+    assert staff.status_code == 200, staff.text
+    chosen = client.post("/api/tenant/billing/choose-plan", headers=h, json={"plan_code": "growth", "billing_cycle": "monthly"})
+    inv_id = chosen.json()["invoice_id"]
+    p1 = client.post(f"/api/tenant/billing/invoices/{inv_id}/demo-confirm", headers=h, json={})
+    p2 = client.post(f"/api/tenant/billing/invoices/{inv_id}/demo-confirm", headers=h, json={})
+    assert p1.status_code == 200 and p2.status_code == 200
+    with ris.db_conn() as conn:
+        cnt = conn.execute("SELECT COUNT(*) n FROM platform_payments WHERE invoice_id=?", (inv_id,)).fetchone()["n"]
+    assert cnt == 1
+
+    # Customer creates a demo payment; support user must get 403 trying to confirm it.
+    cust = TestClient(ris.app)
+    ch = csrf(cust)
+    st = cust.post("/api/auth/register/customer/start", headers=ch, json={
+        "tenant_slug": "sec-s1", "full_name": "Demo Buyer", "email": "buyer@sec-s1.test",
+        "phone": "+256700010003", "password": "Test!Passphrase2026",
+    })
+    codes = st.json()["development_only_codes"]
+    assert cust.post("/api/auth/register/customer/verify", headers=ch, json={
+        "challenge_id": st.json()["challenge_id"], "email_code": codes["email"], "sms_code": codes["sms"],
+    }).status_code == 200
+    pkg_id = cust.get("/api/portal/packages").json()["items"][0]["id"]
+    pay_id = cust.post("/api/portal/purchase", headers=csrf(cust), json={"package_id": pkg_id}).json()["payment_id"]
+
+    sup_client = TestClient(ris.app)
+    assert sup_client.post("/api/auth/login", headers=csrf(sup_client), json={
+        "email": "sup@sec-s1.test", "tenant_slug": "sec-s1", "password": "Test!Passphrase2026",
+    }).status_code == 200
+    assert sup_client.post(f"/api/payments/{pay_id}/demo-confirm", headers=csrf(sup_client), json={}).status_code == 403
+
+
+def test_security_ssrf_ipv6_mapped_dns_and_radius_server(client, monkeypatch):
+    register_isp(client, "sec-s2", "owner@sec-s2.test", "+256700010010")
+    h = csrf(client)
+    for bad in ("::ffff:127.0.0.1", "100.100.100.200", "metadata.google.internal", "router.internal"):
+        assert client.post("/api/routers", headers=h, json={"name": "Bad", "host": bad, "api_port": 8729}).status_code == 400
+    rtr_id = client.post("/api/routers", headers=h, json={"name": "Good", "host": "10.10.0.5", "api_port": 8729}).json()["id"]
+    assert client.put(f"/api/routers/{rtr_id}/credentials", headers=h, json={
+        "api_username": "admin", "api_password": "secret", "radius_server": "169.254.169.254",
+    }).status_code == 400
+
+    import socket
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))])
+    with pytest.raises(ris.HTTPException) as exc:
+        ris.validate_router_host("evil-rebind.example", resolve_dns=True)
+    assert exc.value.status_code == 400
+
+
+def test_security_radius_username_tenant_prefix_isolation(client):
+    register_isp(client, "kampala-wifi-north", "north@kw.test", "+256700010020")
+    with ris.db_conn() as conn:
+        t1 = conn.execute("SELECT id FROM tenants WHERE slug='kampala-wifi-north'").fetchone()["id"]
+        p1 = conn.execute("SELECT * FROM packages WHERE tenant_id=? LIMIT 1", (t1,)).fetchone()
+        conn.execute("INSERT INTO customers(id,tenant_id,name,email,phone,status,service_type,created_at) VALUES('CUS-SHARED1',?,'U1','','+256700010021','active','hotspot',?)", (t1, ris.now_iso()))
+        a1 = ris.ensure_network_account(conn, t1, "CUS-SHARED1", "hotspot", p1)
+    client.post("/api/auth/logout", headers=csrf(client), json={})
+    c2 = TestClient(ris.app)
+    register_isp(c2, "kampala-wifi-south", "south@kw.test", "+256700010022")
+    with ris.db_conn() as conn:
+        t2 = conn.execute("SELECT id FROM tenants WHERE slug='kampala-wifi-south'").fetchone()["id"]
+        p2 = conn.execute("SELECT * FROM packages WHERE tenant_id=? LIMIT 1", (t2,)).fetchone()
+        conn.execute("INSERT INTO customers(id,tenant_id,name,email,phone,status,service_type,created_at) VALUES('CUS-SHARED2',?,'U2','','+256700010023','active','hotspot',?)", (t2, ris.now_iso()))
+        a2 = ris.ensure_network_account(conn, t2, "CUS-SHARED2", "hotspot", p2)
+    assert a1["username"] != a2["username"]
+
+
+def test_security_strict_csp_and_no_inline_scripts(client):
+    home = client.get("/")
+    assert home.status_code == 200
+    csp = home.headers.get("Content-Security-Policy", "")
+    assert "script-src 'self'" in csp
+    assert "script-src 'self' 'unsafe-inline'" not in csp
+    assert "object-src 'none'" in csp
+    assert "<script>" not in home.text
+
+
+def test_security_finite_numeric_parsing_and_rate_limit_eviction(client):
+    register_isp(client, "sec-s6", "owner@sec-s6.test", "+256700010030")
+    h = csrf(client)
+    for bad_val in ("inf", "nan", "1e999", True, -10):
+        resp = client.post("/api/packages", headers=h, json={"name": "BadPkg", "price": bad_val})
+        assert resp.status_code == 400, f"Expected 400 for {bad_val!r}, got {resp.status_code}"
+    # Verify stale bucket eviction runs cleanly
+    ris._RATE_LIMIT_BUCKETS.clear()
+    for i in range(2005):
+        ris._RATE_LIMIT_BUCKETS[f"stale:{i}"] = ris.deque([0.0])
+    ris.enforce_rate_limit("fresh:1", 5, 60)
+    assert len(ris._RATE_LIMIT_BUCKETS) < 10
+
+
+def test_security_worker_prunes_expired_sessions_and_otps(client):
+    with ris.db_conn() as conn:
+        conn.execute("INSERT INTO otp_challenges(id,purpose,tenant_id,email,phone,payload_json,email_hash,sms_hash,attempts,expires_at,created_at) VALUES('OLDOTP','isp_owner',NULL,'a@b.c','+256700000000','{}','x','y',0,'2000-01-01T00:00:00+00:00','2000-01-01T00:00:00+00:00')")
+    res = ris.process_maintenance_once()
+    assert res["otps_pruned"] >= 1
+
+
+def test_platform_direct_isp_release_and_phone_normalization(client):
+    assert ris.normalize_phone("772123456") == "+256772123456"
+    assert ris.normalize_phone("0772123456") == "+256772123456"
+    assert ris.normalize_phone("00256772123456") == "+256772123456"
+    admin = TestClient(ris.app)
+    assert admin.post("/api/auth/login", headers=csrf(admin), json={
+        "email": "Maurice Arinde", "password": "Test!AdminPassphrase2026",
+    }).status_code == 200
+    created = admin.post("/api/platform/tenants", headers=csrf(admin), json={
+        "isp_name": "Direct Kampala ISP", "workspace": "direct-kampala",
+        "owner_name": "Maurice Owner", "email": "owner@direct.ug",
+        "phone": "0772555666", "password": "Direct!Password2026",
+        "plan_code": "growth", "status": "active",
+    })
+    assert created.status_code == 200, created.text
+    tid = created.json()["tenant"]["id"]
+    changed = admin.patch(f"/api/platform/tenants/{tid}/plan", headers=csrf(admin), json={"plan_code": "scale"})
+    assert changed.status_code == 200
+    assert changed.json()["plan_code"] == "scale"
+
+
+def test_captive_portal_repeat_phone_and_live_voucher(client):
+    register_isp(client, "portal-repeat", "owner@portal-repeat.test", "+256700010040")
+    pub = client.get("/api/public/portal/portal-repeat").json()
+    pkg_id = pub["packages"][0]["id"]
+    o1 = client.post("/api/public/portal/portal-repeat/purchase", headers=csrf(client), json={
+        "package_id": pkg_id, "name": "Returning User", "phone": "0772999888",
+    })
+    o2 = client.post("/api/public/portal/portal-repeat/purchase", headers=csrf(client), json={
+        "package_id": pkg_id, "name": "Returning User", "phone": "0772999888",
+    })
+    assert o1.status_code == 200 and o2.status_code == 200
+
+
+def test_airtel_money_sms_webhook_and_expenses_tickets_agents(client, monkeypatch):
+    register_isp(client, "ug-full", "owner@ug-full.test", "+256700010050")
+    h = csrf(client)
+    # Upgrade to growth for agents
+    plan = client.post("/api/tenant/billing/choose-plan", headers=h, json={"plan_code": "growth", "billing_cycle": "monthly"})
+    client.post(f"/api/tenant/billing/invoices/{plan.json()['invoice_id']}/demo-confirm", headers=h, json={})
+
+    # Expenses & P&L
+    exp = client.post("/api/expenses", headers=h, json={"title": "Fiber Uplink", "category": "Bandwidth", "amount": 50000})
+    assert exp.status_code == 200
+    exp_list = client.get("/api/expenses").json()
+    assert exp_list["summary"]["total_expenses_minor"] == 50000
+    assert client.delete(f"/api/expenses/{exp.json()['id']}", headers=h).status_code == 200
+
+    # Agent wallet + voucher batch commission
+    ag_id = client.post("/api/agents", headers=h, json={"name": "Ntinda Agent", "phone": "0772111222", "commission_rate": 10}).json()["id"]
+    pkg_id = client.get("/api/packages").json()["items"][0]["id"]
+    gen = client.post("/api/vouchers/generate", headers=h, json={"package_id": pkg_id, "count": 2, "assigned_agent": ag_id}).json()
+    code = gen["codes"][0]
+    assert client.post("/api/public/portal/ug-full/redeem-voucher", headers=csrf(client), json={"code": code, "name": "Buyer"}).status_code == 200
+    agents = client.get("/api/agents").json()["items"]
+    assert agents[0]["balance_minor"] == 300  # 10% of 3000 UGX
+    assert client.post(f"/api/agents/{ag_id}/topup", headers=h, json={"kind": "payout", "amount_minor": 100}).json()["balance_minor"] == 200
+
+    # Manual invoice payment
+    cid = client.post("/api/customers", headers=h, json={"name": "Invoice Cust", "phone": "0772333444", "package_id": pkg_id}).json()["id"]
+    inv_id = client.post("/api/invoices", headers=h, json={"customer_id": cid, "amount": 3000, "package_id": pkg_id}).json()["id"]
+    assert client.post(f"/api/invoices/{inv_id}/pay", headers=h, json={"provider": "cash", "reference": "CASH-TEST-1"}).status_code == 200
+
+    # SMS forwarder webhook
+    assert client.put("/api/tenant/integrations/sms_forwarder", headers=h, json={
+        "secrets": {"webhook_token": "super-secret-sms-token-123456"}, "config": {},
+    }).status_code == 200
+    inv2 = client.post("/api/invoices", headers=h, json={"customer_id": cid, "amount": 5000, "package_id": pkg_id}).json()["id"]
+    with ris.db_conn() as conn:
+        tid = conn.execute("SELECT id FROM tenants WHERE slug='ug-full'").fetchone()["id"]
+        conn.execute("INSERT INTO payments(id,tenant_id,customer_id,invoice_id,amount_minor,currency,provider,reference,status,created_at) VALUES('PAY-SMSTEST',?,?,?,5000,'UGX','mtn_momo','RIS-ABCDEF123456','pending',?)", (tid, cid, inv2, ris.now_iso()))
+    sms_resp = client.post("/api/webhooks/sms/ug-full", headers={"Authorization": "Bearer super-secret-sms-token-123456"}, json={
+        "sender": "MTN MoMo", "message": "Received UGX 5,000 from 0772333444. Ref RIS-ABCDEF123456 TID: 99887766",
+    })
+    assert sms_resp.status_code == 200 and sms_resp.json()["matched"] is True and sms_resp.json()["status"] == "paid"
+
+    # Airtel Money integration + mocked checkout/verify
+    assert client.put("/api/tenant/integrations/airtel_money", headers=h, json={
+        "secrets": {"client_id": "airtel-cid", "client_secret": "airtel-secret"},
+        "config": {"environment": "sandbox", "country_code": "UG", "currency": "UGX"},
+    }).status_code == 200
+
+    class FakeResp:
+        status_code = 200
+        def __init__(self, payload): self._payload = payload
+        def raise_for_status(self): return None
+        def json(self): return self._payload
+
+    monkeypatch.setattr(ris.requests, "post", lambda url, **kw: FakeResp({"access_token": "tok"}) if "oauth2" in url else FakeResp({"status": {"success": True}}))
+    monkeypatch.setattr(ris.requests, "get", lambda url, **kw: FakeResp({"data": {"transaction": {"status": "TS", "amount": "5000", "currency": "UGX"}}}))
+    with ris.db_conn() as conn:
+        conn.execute("INSERT INTO payments(id,tenant_id,customer_id,invoice_id,amount_minor,currency,provider,reference,status,created_at) VALUES('PAY-AIRTEL1',?,?,?,5000,'UGX','airtel_money','RIS-AIRTEL00001','pending',?)", (tid, cid, inv2, ris.now_iso()))
+    co = client.post("/api/payments/PAY-AIRTEL1/checkout", headers=h, json={"provider": "airtel_money"})
+    assert co.status_code == 200, co.text
+    vf = client.post("/api/payments/PAY-AIRTEL1/verify", headers=h, json={})
+    assert vf.status_code == 200 and vf.json()["status"] == "paid"
+
+    # Support tickets
+    tkt = client.post("/api/tickets", headers=h, json={"customer_id": cid, "subject": "Slow link", "message": "Please check"}).json()["id"]
+    assert client.patch(f"/api/tickets/{tkt}", headers=h, json={"reply": "Investigating now", "status": "in_progress"}).status_code == 200
+
+    # Package delete (unused)
+    unused_pkg = client.post("/api/packages", headers=h, json={"name": "TempPkg", "price": 1000}).json()["id"]
+    assert client.delete(f"/api/packages/{unused_pkg}", headers=h).status_code == 200
+
+    # SQLite migration dry-run integrity check
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import migrate_sqlite_to_postgres as mig
+    report = mig.migrate(ris.DB_PATH, None, dry_run=True)
+    assert report["ok"] is True, report["errors"]
+
+
+def test_routeros_provisioning_disconnect_coa_and_live_portal_voucher(client, monkeypatch):
+    import socket
+    import types
+    from unittest.mock import patch
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("RIS_CREDENTIALS_KEY", Fernet.generate_key().decode())
+    register_isp(client, "ros-live-ug", "owner@ros-live.test", "+256700010060")
+    h = csrf(client)
+    router = client.post("/api/routers", headers=h, json={"name": "Kampala Lab", "host": "192.0.2.1", "api_port": 8729})
+    assert router.status_code == 200, router.text
+    router_id = router.json()["id"]
+    saved = client.put(f"/api/routers/{router_id}/credentials", headers=h, json={
+        "api_username": "ris-api", "api_password": "Router!Secret", "radius_secret": "CoA!Secret",
+    })
+    assert saved.status_code == 200
+
+    operations = []
+    active_sessions = []
+
+    class FakeResource:
+        def __init__(self, path):
+            self.path = path
+        def get(self):
+            if self.path == "/system/resource":
+                return [{"version": "7.18.2"}]
+            if self.path == "/system/identity":
+                return [{"name": "RIS-UG-LAB"}]
+            if self.path == "/ip/hotspot/user":
+                return []
+            if self.path == "/ip/hotspot/active":
+                return list(active_sessions)
+            return []
+        def add(self, **values):
+            operations.append((self.path, "add", values))
+        def set(self, **values):
+            operations.append((self.path, "set", values))
+        def remove(self, **values):
+            operations.append((self.path, "remove", values))
+            active_sessions.clear()
+
+    class FakeAPI:
+        def get_resource(self, path):
+            return FakeResource(path)
+
+    class FakePool:
+        def __init__(self, *args, **kwargs):
+            pass
+        def get_api(self):
+            return FakeAPI()
+        def disconnect(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "routeros_api", types.SimpleNamespace(RouterOsApiPool=FakePool))
+
+    tested = client.post(f"/api/routers/{router_id}/test", headers=csrf(client), json={})
+    assert tested.status_code == 200, tested.text
+
+    pkg_id = client.get("/api/packages").json()["items"][0]["id"]
+    code = client.post("/api/vouchers/generate", headers=csrf(client), json={"package_id": pkg_id, "count": 1}).json()["codes"][0]
+
+    # Live voucher redemption in production mode succeeds when router is online
+    monkeypatch.setattr(ris, "ENVIRONMENT", "production")
+    redeemed = client.post("/api/public/portal/ros-live-ug/redeem-voucher", headers=csrf(client), json={
+        "code": code, "name": "Live Hotspot User", "phone": "0772444555",
+    })
+    assert redeemed.status_code == 200, redeemed.text
+    creds = redeemed.json().get("network_credentials")
+    assert creds and creds["username"] and creds["password"]
+    assert any(path == "/ip/hotspot/user" and op == "add" and vals.get("name") == creds["username"] for path, op, vals in operations)
+
+    # Restore development mode and test active session disconnect + RFC 5176 CoA UDP packet
+    monkeypatch.setattr(ris, "ENVIRONMENT", "development")
+    active_sessions.append({".id": "*99", "user": creds["username"]})
+
+    sent_packets = []
+
+    class FakeSock:
+        def settimeout(self, timeout):
+            pass
+        def sendto(self, data, addr):
+            sent_packets.append((data, addr))
+        def recvfrom(self, size):
+            return b"\x29\x01\x00\x14" + b"\x00" * 16, ("192.0.2.1", 1700)
+        def close(self):
+            pass
+
+    disc_headers = csrf(client)
+    orig_send_disconnect = ris.send_radius_disconnect
+    with patch.object(ris, "send_radius_disconnect", lambda host, secret, username, **kw: True):
+        disc = client.post(f"/api/routers/{router_id}/disconnect-session", headers=disc_headers, json={"username": creds["username"]})
+    assert disc.status_code == 200, disc.text
+    assert disc.json()["removed"] == 1
+    assert disc.json()["coa_ack"] is True
+
+    # Directly verify RFC 5176 Disconnect-Request UDP packet builder using a scoped patch
+    with patch.object(socket, "socket", lambda *args, **kwargs: FakeSock()):
+        assert orig_send_disconnect("192.0.2.1", "CoA!Secret", creds["username"]) is True
+    assert sent_packets and sent_packets[0][0][0] == 40

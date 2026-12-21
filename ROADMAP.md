@@ -24,14 +24,22 @@ RIS aims to be the complete operational backbone for independent ISPs, WISPs, an
 - [x] First-run secret generation (`setup.py` + `backend/.env.example`) and Fernet encryption at rest for ISP payment and router credentials.
 - [x] Dual-channel email + SMS OTP verification for ISP and customer onboarding.
 - [x] Idempotent payment settlement (`settle_customer_payment`) with unique subscription-per-payment constraint.
-- [x] **Security Hardening (Issues #5–#11):**
+- [x] **Security Hardening (Issues #5–#11 & v1.1.0 Audit):**
   - Restored `backend/.env.example` for clean setup and Docker builds (#5).
-  - Added sliding-window rate limiting on login and public portal endpoints (#6).
-  - Fixed TOCTOU race conditions in voucher redemption and trial checkout confirmation (#7).
+  - Added sliding-window rate limiting on login, OTP registration, and public portal endpoints (#6).
+  - Fixed TOCTOU race conditions in voucher redemption, trial confirmation, and demo confirmation (#7, v1.1.0).
   - Prevented Host header injection in `public_base_url()` (#8).
-  - Added SSRF host validation for RouterOS host registration (#9).
-  - Added strict input validation on package updates and tenant custom domains (#10).
-  - Hardened webhook JSON parsing, exact `Decimal` amount checks, `Content-Security-Policy` headers, and suspended-tenant login rejection (#11).
+  - Added SSRF host, IPv4-mapped IPv6, metadata hostname, `radius_server`, and DNS-resolution checks (#9, v1.1.0).
+  - Added strict finite numeric validation on packages, invoices, expenses, agents, and custom domains (#10, v1.1.0).
+  - Hardened webhook JSON parsing, exact `Decimal` amount checks, strict `script-src 'self'` CSP, and suspended-tenant login rejection (#11, v1.1.0).
+  - Added cross-tenant FreeRADIUS `nas` & username collision protection and expired session/challenge pruning (v1.1.0).
+- [x] **v1.1.0 Workspace & Uganda ISP Modules (Issues #1, #2, #3, #12–#14 foundation):**
+  - Direct platform-admin ISP release (`POST /api/platform/tenants`) and plan management, `RIS_COOKIE_SECURE` Docker HTTP fix, and PWA files copied into Docker image (#3).
+  - Returning-customer phone reuse, live captive-portal checkout, and live voucher redemption returning Hotspot credentials (#2).
+  - Package edit/delete, voucher CSV export/print/revoke/agent batch assignment, manual invoice payment/cancel, agent wallet & commissions, expenses & P&L, support tickets, staff/RBAC management (#1).
+  - Airtel Money Uganda adapter, Android SMS Forwarder webhook (`/api/webhooks/sms/{tenant}`), and durable `webhook_jobs` retry queue (code complete; live merchant certification pending #13).
+  - RouterOS subscriber provisioning, active session disconnect, RFC 5176 UDP CoA/Disconnect helper, and `radacct` usage sync (code complete; hardware lab certification pending #14).
+  - PostgreSQL RLS policy script (`backend/migrations/001_postgresql_rls.sql`) and SQLite-to-PostgreSQL migration CLI (`backend/migrate_sqlite_to_postgres.py`) (#12).
 
 ---
 

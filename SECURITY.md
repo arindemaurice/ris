@@ -17,4 +17,4 @@ Do not publish passwords, API keys, router credentials, customer information or 
 
 ## Scope
 
-RIS v1.0.0 is an initial public release, not a production security certification. See `CODE-AUDIT-AND-ROADMAP.md` for known gaps and required validation.
+RIS v1.1.0 includes application-layer hardening (strict `script-src 'self'` CSP, DNS-rebinding & IPv4-mapped IPv6 SSRF checks, finite numeric validation, role-checked atomic payment settlement, cross-tenant RADIUS `nas`/username isolation, OTP rate limiting, and session/challenge pruning) plus PostgreSQL RLS SQL templates (`backend/migrations/001_postgresql_rls.sql`). It is not a substitute for an independent third-party penetration test or live hardware/payment certification. See `CODE-AUDIT-AND-ROADMAP.md` for known gaps and required validation.

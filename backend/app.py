@@ -17,7 +17,9 @@ import os
 import re
 import secrets
 import smtplib
+import socket
 import sqlite3
+import struct
 import threading
 import time
 import uuid
@@ -48,8 +50,15 @@ ENVIRONMENT = os.getenv("RIS_ENV", "development").lower()
 DB_PATH = os.getenv("RIS_DB_PATH", str(BASE_DIR / "data" / "ris.db"))
 OTP_TTL_MINUTES = max(3, min(int(os.getenv("RIS_OTP_TTL_MINUTES", "10")), 30))
 OTP_MAX_ATTEMPTS = max(3, min(int(os.getenv("RIS_OTP_MAX_ATTEMPTS", "5")), 10))
+OTP_REQUIRE_BOTH = os.getenv("RIS_OTP_REQUIRE_BOTH", "true").lower() == "true"
 DEV_SHOW_OTP = ENVIRONMENT != "production" and os.getenv("RIS_DEV_SHOW_OTP", "true").lower() == "true"
 PAYMENT_MODE = os.getenv("RIS_PAYMENT_MODE", "demo" if ENVIRONMENT != "production" else "live").lower()
+COOKIE_SECURE_SETTING = os.getenv("RIS_COOKIE_SECURE", "auto").strip().lower()
+COOKIE_SECURE = (
+    COOKIE_SECURE_SETTING == "true"
+    if COOKIE_SECURE_SETTING in ("true", "false")
+    else (ENVIRONMENT == "production" and os.getenv("PUBLIC_BASE_URL", "").strip().lower().startswith("https://"))
+)
 BOOTSTRAP_EMAIL = os.getenv("RIS_BOOTSTRAP_ADMIN_EMAIL", "admin@example.com").strip().lower()
 BOOTSTRAP_ADMIN_NAME = os.getenv("RIS_BOOTSTRAP_ADMIN_NAME", "Maurice Arinde").strip() or "RIS Platform Administrator"
 BOOTSTRAP_PASSWORD = os.getenv("RIS_BOOTSTRAP_ADMIN_PASSWORD", "")
@@ -69,14 +78,14 @@ async def lifespan(application: FastAPI):
     yield
 
 
-app = FastAPI(title=APP_NAME, version="1.0.0", docs_url="/api/docs" if ENVIRONMENT != "production" else None, redoc_url=None, openapi_url="/api/openapi.json" if ENVIRONMENT != "production" else None, lifespan=lifespan)
+app = FastAPI(title=APP_NAME, version="1.1.0", docs_url="/api/docs" if ENVIRONMENT != "production" else None, redoc_url=None, openapi_url="/api/openapi.json" if ENVIRONMENT != "production" else None, lifespan=lifespan)
 app.add_middleware(
     SessionMiddleware,
     secret_key=APP_SECRET or "UNSAFE-DEV-ONLY-CHANGE-ME",
     session_cookie="ris_session",
     max_age=60 * 60 * 12,
     same_site="lax",
-    https_only=ENVIRONMENT == "production",
+    https_only=COOKIE_SECURE,
 )
 allowed_origins = [x.strip() for x in os.getenv("RIS_ALLOWED_ORIGINS", "http://127.0.0.1:8000,http://localhost:8000").split(",") if x.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=allowed_origins, allow_credentials=True, allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], allow_headers=["Content-Type", "X-CSRF-Token"])
@@ -135,14 +144,15 @@ CREATE TABLE IF NOT EXISTS packages (
  price_minor INTEGER NOT NULL CHECK(price_minor >= 0), currency TEXT NOT NULL DEFAULT 'UGX',
  validity_hours INTEGER NOT NULL DEFAULT 24, data_limit_mb INTEGER NOT NULL DEFAULT 0,
  speed_down_kbps INTEGER NOT NULL DEFAULT 0, speed_up_kbps INTEGER NOT NULL DEFAULT 0,
- device_limit INTEGER NOT NULL DEFAULT 1, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
+ device_limit INTEGER NOT NULL DEFAULT 1, router_id TEXT, ip_pool TEXT DEFAULT '',
+ active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_packages_tenant ON packages(tenant_id, active);
 CREATE TABLE IF NOT EXISTS vouchers (
  code TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
  package_id TEXT NOT NULL REFERENCES packages(id), batch_id TEXT NOT NULL,
  status TEXT NOT NULL DEFAULT 'unused', assigned_agent TEXT, expires_at TEXT,
- redeemed_by TEXT, created_at TEXT NOT NULL
+ redeemed_by TEXT, redeemed_at TEXT, created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_vouchers_tenant ON vouchers(tenant_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS invoices (
@@ -171,14 +181,54 @@ CREATE INDEX IF NOT EXISTS ix_subscriptions_customer_status ON subscriptions(ten
 CREATE TABLE IF NOT EXISTS routers (
  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
  name TEXT NOT NULL, host TEXT NOT NULL, api_port INTEGER NOT NULL DEFAULT 8729,
- site TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'unverified', last_seen TEXT,
+ site TEXT DEFAULT '', use_ssl INTEGER NOT NULL DEFAULT 1, auto_provision INTEGER NOT NULL DEFAULT 1,
+ status TEXT NOT NULL DEFAULT 'unverified', last_seen TEXT,
  created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS agents (
  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
  name TEXT NOT NULL, phone TEXT DEFAULT '', commission_rate REAL NOT NULL DEFAULT 0,
+ balance_minor INTEGER NOT NULL DEFAULT 0, user_id TEXT,
  status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agent_transactions (
+ id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+ agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+ kind TEXT NOT NULL, amount_minor INTEGER NOT NULL, balance_after_minor INTEGER NOT NULL,
+ reference TEXT, note TEXT DEFAULT '', created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_agent_tx_tenant ON agent_transactions(tenant_id, agent_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS expenses (
+ id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+ title TEXT NOT NULL, category TEXT NOT NULL, amount_minor INTEGER NOT NULL,
+ currency TEXT NOT NULL DEFAULT 'UGX', incurred_on TEXT NOT NULL, notes TEXT DEFAULT '',
+ recorded_by TEXT, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_expenses_tenant ON expenses(tenant_id, incurred_on DESC);
+CREATE TABLE IF NOT EXISTS support_tickets (
+ id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+ customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL, created_by_user_id TEXT,
+ subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL DEFAULT 'normal',
+ status TEXT NOT NULL DEFAULT 'open', reply TEXT DEFAULT '', replied_at TEXT,
+ created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_tickets_tenant ON support_tickets(tenant_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS usage_sessions (
+ id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+ customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL, username TEXT NOT NULL,
+ router_id TEXT, service_type TEXT NOT NULL DEFAULT 'hotspot', session_id TEXT,
+ bytes_in INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0,
+ uptime_seconds INTEGER NOT NULL DEFAULT 0, caller_id TEXT DEFAULT '',
+ ip_address TEXT DEFAULT '', active INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_usage_tenant_user ON usage_sessions(tenant_id, username, updated_at DESC);
+CREATE TABLE IF NOT EXISTS webhook_jobs (
+ id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+ provider TEXT NOT NULL, payload_json TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+ next_retry_at TEXT NOT NULL, last_error TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'queued',
+ created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_webhook_jobs_due ON webhook_jobs(status, next_retry_at);
 CREATE TABLE IF NOT EXISTS audit_logs (
  id TEXT PRIMARY KEY, tenant_id TEXT, actor_id TEXT, action TEXT NOT NULL,
  entity TEXT, entity_id TEXT, details_json TEXT, created_at TEXT NOT NULL
@@ -338,6 +388,10 @@ def migrate_existing_schema(conn) -> None:
         "network_accounts": {"provision_status": "TEXT NOT NULL DEFAULT 'pending'"},
         "platform_invoices": {"plan_code": "TEXT", "billing_cycle": "TEXT NOT NULL DEFAULT 'monthly'"},
         "platform_payments": {"checkout_url": "TEXT"},
+        "routers": {"use_ssl": "INTEGER NOT NULL DEFAULT 1", "auto_provision": "INTEGER NOT NULL DEFAULT 1"},
+        "packages": {"router_id": "TEXT", "ip_pool": "TEXT DEFAULT ''"},
+        "agents": {"balance_minor": "INTEGER NOT NULL DEFAULT 0", "user_id": "TEXT"},
+        "vouchers": {"redeemed_at": "TEXT"},
     }
     for table, columns in additions.items():
         if DATABASE_URL:
@@ -408,12 +462,49 @@ def normalize_email(value: Any) -> str:
 
 
 def normalize_phone(value: Any) -> str:
-    value = re.sub(r"[^0-9+]", "", str(value or "").strip())
-    if value.startswith("0") and len(value) == 10:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    value = re.sub(r"[^0-9+]", "", raw)
+    if value.startswith("00"):
+        value = "+" + value[2:]
+    elif value.startswith("0") and len(value) == 10:
         value = "+256" + value[1:]
+    elif value.startswith("7") and len(value) == 9:
+        value = "+256" + value
     elif value.startswith("256"):
         value = "+" + value
     return value
+
+
+def parse_int_amount(value: Any, field_name: str, minimum: int = 0, maximum: int = 10_000_000_000) -> int:
+    if isinstance(value, bool):
+        raise HTTPException(400, f"{field_name} must be a valid number.")
+    try:
+        dec = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        raise HTTPException(400, f"{field_name} must be a valid number.")
+    if not dec.is_finite():
+        raise HTTPException(400, f"{field_name} must be a finite number.")
+    integer = int(round(dec))
+    if integer < minimum or integer > maximum:
+        raise HTTPException(400, f"{field_name} must be between {minimum:,} and {maximum:,}.")
+    return integer
+
+
+def parse_decimal_rate(value: Any, field_name: str, minimum: float = 0.0, maximum: float = 100.0) -> float:
+    if isinstance(value, bool):
+        raise HTTPException(400, f"{field_name} must be a valid number.")
+    try:
+        dec = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        raise HTTPException(400, f"{field_name} must be a valid number.")
+    if not dec.is_finite():
+        raise HTTPException(400, f"{field_name} must be a finite number.")
+    val = float(dec)
+    if val < minimum or val > maximum:
+        raise HTTPException(400, f"{field_name} must be between {minimum} and {maximum}.")
+    return val
 
 
 def slugify(value: str) -> str:
@@ -469,14 +560,19 @@ def get_tenant_integration(conn, tenant_id: str, provider: str) -> tuple[dict, d
 
 def provider_status(conn, tenant_id: str) -> dict:
     result = {}
-    for provider in ("flutterwave", "mtn_momo", "airtel_money"):
+    for provider in ("flutterwave", "mtn_momo", "airtel_money", "sms_forwarder"):
         row = conn.execute("SELECT enabled,config_json,updated_at FROM tenant_integrations WHERE tenant_id=? AND provider=?", (tenant_id, provider)).fetchone()
         result[provider] = {"configured": bool(row and row["enabled"]), "updated_at": row["updated_at"] if row else None}
     return result
 
 
 def save_tenant_integration(conn, tenant_id: str, provider: str, secrets_in: dict, config: dict) -> None:
-    allowed = {"flutterwave": {"secret_key", "webhook_secret"}, "mtn_momo": {"api_user", "api_key", "subscription_key"}, "airtel_money": {"client_id", "client_secret"}}
+    allowed = {
+        "flutterwave": {"secret_key", "webhook_secret"},
+        "mtn_momo": {"api_user", "api_key", "subscription_key"},
+        "airtel_money": {"client_id", "client_secret"},
+        "sms_forwarder": {"webhook_token"},
+    }
     if provider not in allowed:
         raise HTTPException(400, "Unsupported payment provider.")
     existing = get_tenant_integration(conn, tenant_id, provider)
@@ -500,6 +596,10 @@ def save_tenant_integration(conn, tenant_id: str, provider: str, secrets_in: dic
         if env not in ("sandbox", "production"):
             raise HTTPException(400, "MTN environment must be sandbox or production.")
         public_config = {"environment": env, "target_environment": target}
+    elif provider == "sms_forwarder":
+        if len(merged["webhook_token"]) < 16:
+            raise HTTPException(400, "SMS forwarder webhook token must be at least 16 characters.")
+        public_config = {"channel": "android_sms_forwarder"}
     else:
         env = str(config.get("environment", "sandbox")).lower()
         if env not in ("sandbox", "production"):
@@ -593,7 +693,14 @@ def enforce_rate_limit(key: str, limit: int, window_seconds: int, detail: str = 
     now = time.monotonic()
     cutoff = now - window_seconds
     with _RATE_LIMIT_LOCK:
-        bucket = _RATE_LIMIT_BUCKETS.setdefault(key, deque())
+        if len(_RATE_LIMIT_BUCKETS) > 2000:
+            stale = [k for k, b in _RATE_LIMIT_BUCKETS.items() if not b or b[-1] <= cutoff]
+            for k in stale:
+                del _RATE_LIMIT_BUCKETS[k]
+        bucket = _RATE_LIMIT_BUCKETS.get(key)
+        if bucket is None:
+            bucket = deque()
+            _RATE_LIMIT_BUCKETS[key] = bucket
         while bucket and bucket[0] <= cutoff:
             bucket.popleft()
         if len(bucket) >= limit:
@@ -601,23 +708,52 @@ def enforce_rate_limit(key: str, limit: int, window_seconds: int, detail: str = 
         bucket.append(now)
 
 
-def validate_router_host(host: str) -> str:
+def _check_ip_allowed(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None:
+        ip_obj = mapped
+    if (
+        ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+        or ip_obj.is_reserved
+        or str(ip_obj) == "100.100.100.200"
+    ):
+        raise HTTPException(400, "Loopback, link-local, metadata, multicast, reserved, and unspecified router IPs are not permitted.")
+
+
+def validate_router_host(host: str, resolve_dns: bool = False) -> str:
     cleaned = host.strip()
     if not cleaned or len(cleaned) > 253:
         raise HTTPException(400, "Enter a valid router hostname or IP address.")
     if os.getenv("RIS_ALLOW_LOCAL_ROUTER_HOSTS", "false").lower() == "true":
         return cleaned
-    lowered = cleaned.lower()
-    if lowered in ("localhost", "localhost.localdomain") or lowered.endswith(".localhost"):
-        raise HTTPException(400, "Loopback router hosts are not permitted.")
+    lowered = cleaned.lower().rstrip(".")
+    if (
+        lowered in ("localhost", "localhost.localdomain", "metadata.google.internal", "instance-data")
+        or lowered.endswith(".localhost")
+        or lowered.endswith(".local")
+        or lowered.endswith(".internal")
+    ):
+        raise HTTPException(400, "Loopback and internal metadata hostnames are not permitted.")
     try:
         ip = ipaddress.ip_address(cleaned)
     except ValueError:
         if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", cleaned):
             raise HTTPException(400, "Enter a valid router hostname or IP address.")
+        if resolve_dns:
+            try:
+                infos = socket.getaddrinfo(cleaned, None)
+            except socket.gaierror as exc:
+                raise HTTPException(400, f"Could not resolve router hostname: {cleaned}") from exc
+            if not infos:
+                raise HTTPException(400, f"Could not resolve router hostname: {cleaned}")
+            for info in infos:
+                addr = info[4][0]
+                _check_ip_allowed(ipaddress.ip_address(addr))
         return cleaned
-    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-        raise HTTPException(400, "Loopback, link-local, multicast, and unspecified router IPs are not permitted.")
+    _check_ip_allowed(ip)
     return cleaned
 
 
@@ -776,9 +912,9 @@ def deliver_codes(challenge_id: str, email: str, phone: str, email_code: str, sm
     except Exception as exc:
         errors["sms"] = str(exc)
         log_otp_delivery(challenge_id, "sms", phone, "africas_talking", "development_preview" if DEV_SHOW_OTP else "failed", str(exc))
-    if errors and ENVIRONMENT == "production":
+    if errors and ENVIRONMENT == "production" and OTP_REQUIRE_BOTH:
         raise RuntimeError("OTP delivery failed. Check your email/SMS provider configuration.")
-    if errors and not DEV_SHOW_OTP:
+    if errors and not DEV_SHOW_OTP and (OTP_REQUIRE_BOTH or not any(delivered.values())):
         raise RuntimeError("OTP delivery is incomplete. Configure Gmail SMTP and Africa's Talking.")
     return {"delivered": delivered, "debug": bool(errors and DEV_SHOW_OTP), "errors": errors}
 
@@ -789,9 +925,11 @@ def start_challenge(purpose: str, email: str, phone: str, payload: dict, tenant_
     if not re.fullmatch(r"\+\d{10,15}", phone):
         raise HTTPException(400, "Enter a phone number in international format, such as +2567XXXXXXXX.")
     with db_conn() as conn:
-        recent = conn.execute("SELECT COUNT(*) n FROM otp_challenges WHERE email=? AND created_at>?", (email, (datetime.now(timezone.utc)-timedelta(hours=1)).isoformat())).fetchone()["n"]
-        if recent >= 5:
-            raise HTTPException(429, "Too many verification attempts for this email. Try again later.")
+        one_hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        recent = conn.execute("SELECT COUNT(*) n FROM otp_challenges WHERE email=? AND created_at>?", (email, one_hour_ago)).fetchone()["n"]
+        recent_phone = conn.execute("SELECT COUNT(*) n FROM otp_challenges WHERE phone=? AND created_at>?", (phone, one_hour_ago)).fetchone()["n"]
+        if recent >= 5 or recent_phone >= 5:
+            raise HTTPException(429, "Too many verification attempts for this email or phone. Try again later.")
         cid = uuid.uuid4().hex
         email_code = f"{secrets.randbelow(900000) + 100000:06d}"
         sms_code = f"{secrets.randbelow(900000) + 100000:06d}"
@@ -868,7 +1006,9 @@ async def security_headers(request: Request, call_next):
         "img-src 'self' data:; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com; "
-        "script-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
         "frame-ancestors 'none'"
     )
     if request.url.path.startswith("/api/"):
@@ -886,17 +1026,26 @@ def index(tenant_slug: str | None = None):
 
 @app.get("/manifest.webmanifest", include_in_schema=False)
 def pwa_manifest():
-    return FileResponse(PROJECT_DIR / "manifest.webmanifest", media_type="application/manifest+json")
+    path = PROJECT_DIR / "manifest.webmanifest"
+    if not path.exists():
+        raise HTTPException(404, "Manifest not found.")
+    return FileResponse(path, media_type="application/manifest+json")
 
 
 @app.get("/service-worker.js", include_in_schema=False)
 def pwa_service_worker():
-    return FileResponse(PROJECT_DIR / "service-worker.js", media_type="application/javascript", headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+    path = PROJECT_DIR / "service-worker.js"
+    if not path.exists():
+        raise HTTPException(404, "Service worker not found.")
+    return FileResponse(path, media_type="application/javascript", headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
 
 
 @app.get("/offline.html", include_in_schema=False)
 def offline_page():
-    return FileResponse(PROJECT_DIR / "offline.html")
+    path = PROJECT_DIR / "offline.html"
+    if not path.exists():
+        raise HTTPException(404, "Offline page not found.")
+    return FileResponse(path)
 
 
 app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIR / "assets")), name="assets")
@@ -922,6 +1071,7 @@ def csrf_token(request: Request):
 @app.post("/api/auth/register/isp/start")
 def register_isp_start(request: Request, data: dict):
     csrf_check(request)
+    enforce_rate_limit(f"reg_isp_start:{client_ip(request)}", 10, 600, "Too many ISP registration attempts. Please wait and try again.")
     name = str(data.get("isp_name", "")).strip()
     owner = str(data.get("full_name", "")).strip()
     email = normalize_email(data.get("email"))
@@ -946,6 +1096,7 @@ def register_isp_start(request: Request, data: dict):
 @app.post("/api/auth/register/isp/verify")
 def register_isp_verify(request: Request, data: dict):
     csrf_check(request)
+    enforce_rate_limit(f"reg_isp_verify:{client_ip(request)}", 20, 300, "Too many verification attempts. Please wait and try again.")
     challenge = verify_challenge(str(data.get("challenge_id", "")), str(data.get("email_code", "")), str(data.get("sms_code", "")), "isp_owner")
     row, payload = challenge["row"], challenge["payload"]
     tenant_id, user_id = new_id("TEN"), new_id("USR")
@@ -955,7 +1106,7 @@ def register_isp_verify(request: Request, data: dict):
         with db_conn() as conn:
             if conn.execute("SELECT 1 FROM tenants WHERE slug=?", (payload["workspace"],)).fetchone():
                 raise HTTPException(409, "Workspace was registered by someone else. Start again with another workspace name.")
-            conn.execute("INSERT INTO tenants(id,name,slug,email,phone,status,plan,brand_name,trial_ends_at,created_at) VALUES(?,?,?,?,?,'trial','Starter',?,?,?)",
+            conn.execute("INSERT INTO tenants(id,name,slug,email,phone,status,plan,brand_name,trial_ends_at,created_at) VALUES(?,?,?,?,?,'trial','starter',?,?,?)",
                          (tenant_id, payload["isp_name"], payload["workspace"], row["email"], row["phone"], payload["isp_name"], trial_end, now.isoformat()))
             conn.execute("INSERT INTO users(id,tenant_id,full_name,email,phone,password_hash,role,status,created_at) VALUES(?,?,?,?,?,?,'owner','active',?)",
                          (user_id, tenant_id, payload["full_name"], row["email"], row["phone"], payload["password_hash"], now.isoformat()))
@@ -977,6 +1128,7 @@ def register_isp_verify(request: Request, data: dict):
 @app.post("/api/auth/register/customer/start")
 def register_customer_start(request: Request, data: dict):
     csrf_check(request)
+    enforce_rate_limit(f"reg_cust_start:{client_ip(request)}", 15, 600, "Too many customer registration attempts. Please wait and try again.")
     tenant_slug = slugify(str(data.get("tenant_slug", "")))
     name, email = str(data.get("full_name", "")).strip(), normalize_email(data.get("email"))
     phone, password = normalize_phone(data.get("phone")), str(data.get("password", ""))
@@ -995,6 +1147,7 @@ def register_customer_start(request: Request, data: dict):
 @app.post("/api/auth/register/customer/verify")
 def register_customer_verify(request: Request, data: dict):
     csrf_check(request)
+    enforce_rate_limit(f"reg_cust_verify:{client_ip(request)}", 20, 300, "Too many verification attempts. Please wait and try again.")
     challenge = verify_challenge(str(data.get("challenge_id", "")), str(data.get("email_code", "")), str(data.get("sms_code", "")), "customer")
     row, payload = challenge["row"], challenge["payload"]
     user_id, customer_id = new_id("USR"), new_id("CUS")
@@ -1178,6 +1331,90 @@ def platform_tenant_status(tenant_id: str, request: Request, data: dict, user: d
             raise HTTPException(404, "ISP workspace not found.")
         audit(conn, user, "tenant_status_changed", "tenant", tenant_id, {"status": status})
     return {"success": True, "status": status}
+
+
+@app.post("/api/platform/tenants")
+def platform_create_tenant(request: Request, data: dict, user: dict = Depends(need_roles("platform_admin"))):
+    """Directly create/release an ISP workspace as platform admin without OTP."""
+    csrf_check(request)
+    isp_name = str(data.get("isp_name", data.get("name", ""))).strip()
+    owner_name = str(data.get("owner_name", data.get("full_name", ""))).strip()
+    email = normalize_email(data.get("email"))
+    phone = normalize_phone(data.get("phone"))
+    password = str(data.get("password", ""))
+    slug = slugify(str(data.get("workspace", "") or isp_name))
+    plan_code = str(data.get("plan_code", "starter")).strip().lower()
+    status = str(data.get("status", "active")).strip().lower()
+    if len(isp_name) < 2 or len(owner_name) < 2:
+        raise HTTPException(400, "Enter the ISP business name and owner's full name.")
+    if len(slug) < 3:
+        raise HTTPException(400, "Workspace slug must contain at least three letters or numbers.")
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(400, "Enter a valid owner email address.")
+    if not re.fullmatch(r"\+\d{10,15}", phone):
+        raise HTTPException(400, "Enter a valid phone number (e.g. +2567XXXXXXXX).")
+    if len(password) < 12:
+        raise HTTPException(400, "Owner password must contain at least 12 characters.")
+    if status not in ("trial", "active"):
+        raise HTTPException(400, "Status must be trial or active.")
+    tenant_id, user_id = new_id("TEN"), new_id("USR")
+    now = datetime.now(timezone.utc)
+    period_end = (now + timedelta(days=14 if status == "trial" else 30)).isoformat()
+    with db_conn() as conn:
+        plan = conn.execute("SELECT code FROM saas_plans WHERE code=? AND active=1", (plan_code,)).fetchone()
+        if not plan:
+            raise HTTPException(400, "Invalid SaaS plan code.")
+        if conn.execute("SELECT 1 FROM tenants WHERE slug=?", (slug,)).fetchone():
+            raise HTTPException(409, "That workspace slug is already taken.")
+        conn.execute(
+            "INSERT INTO tenants(id,name,slug,email,phone,status,plan,brand_name,trial_ends_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (tenant_id, isp_name, slug, email, phone, status, plan_code, isp_name, period_end if status == "trial" else None, now.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO users(id,tenant_id,full_name,email,phone,password_hash,role,status,created_at) VALUES(?,?,?,?,?,?,'owner','active',?)",
+            (user_id, tenant_id, owner_name, email, phone, hash_password(password), now.isoformat()),
+        )
+        portal_config = {
+            "headline": f"Welcome to {isp_name}",
+            "welcome_message": "Choose an internet package or enter your voucher to get connected.",
+            "primary_color": "#087bd1",
+            "background_color": "#071a2e",
+            "footer_text": "Powered by RIS",
+            "show_registration": True,
+            "show_packages": True,
+            "show_voucher": True,
+        }
+        conn.execute("INSERT INTO captive_portals(id,tenant_id,enabled,config_json,created_at,updated_at) VALUES(?,?,1,?,?,?)", (new_id("CPT"), tenant_id, json.dumps(portal_config), now_iso(), now_iso()))
+        conn.execute(
+            "INSERT INTO tenant_subscriptions(id,tenant_id,plan_code,status,billing_cycle,period_start,period_end,trial_ends_at,next_invoice_at,created_at,updated_at) VALUES(?,?,?,?, 'monthly',?,?,?,?,?,?)",
+            (new_id("SAS"), tenant_id, plan_code, status, now.isoformat(), period_end, period_end if status == "trial" else None, period_end, now_iso(), now_iso()),
+        )
+        conn.execute(
+            "INSERT INTO packages(id,tenant_id,name,service_type,price_minor,currency,validity_hours,data_limit_mb,speed_down_kbps,speed_up_kbps,device_limit,active,created_at) VALUES(?,?,?,'hotspot',3000,'UGX',24,2048,2000,1000,1,1,?)",
+            (new_id("PKG"), tenant_id, "Starter 2GB Daily", now.isoformat()),
+        )
+        audit(conn, user, "platform_tenant_released", "tenant", tenant_id, {"slug": slug, "plan": plan_code, "status": status})
+    return {
+        "success": True,
+        "tenant": {"id": tenant_id, "name": isp_name, "slug": slug, "plan": plan_code, "status": status, "portal_url": f"/portal/{slug}"},
+        "message": f"ISP workspace '{isp_name}' released successfully.",
+    }
+
+
+@app.patch("/api/platform/tenants/{tenant_id}/plan")
+def platform_tenant_plan(tenant_id: str, request: Request, data: dict, user: dict = Depends(need_roles("platform_admin"))):
+    csrf_check(request)
+    plan_code = str(data.get("plan_code", "")).strip().lower()
+    with db_conn() as conn:
+        plan = conn.execute("SELECT code FROM saas_plans WHERE code=? AND active=1", (plan_code,)).fetchone()
+        if not plan:
+            raise HTTPException(400, "Invalid SaaS plan code.")
+        cur = conn.execute("UPDATE tenants SET plan=? WHERE id=?", (plan_code, tenant_id))
+        if not cur.rowcount:
+            raise HTTPException(404, "ISP workspace not found.")
+        conn.execute("UPDATE tenant_subscriptions SET plan_code=?,updated_at=? WHERE tenant_id=?", (plan_code, now_iso(), tenant_id))
+        audit(conn, user, "platform_tenant_plan_changed", "tenant", tenant_id, {"plan_code": plan_code})
+    return {"success": True, "plan_code": plan_code}
 
 
 # ---------------------------------------------------------------------------
@@ -1375,26 +1612,27 @@ def add_package(request: Request, data: dict, user: dict = Depends(need_roles("o
     csrf_check(request)
     tid = tenant_user(user)
     name = str(data.get("name", "")).strip()
-    try:
-        price = int(round(float(data.get("price", 0))))
-        validity = int(data.get("validity_hours", 24))
-        quota = int(data.get("data_limit_mb", 0))
-        down = int(data.get("speed_down_kbps", 0))
-        up = int(data.get("speed_up_kbps", 0))
-        devices = int(data.get("device_limit", 1))
-    except (TypeError, ValueError):
-        raise HTTPException(400, "Price, validity, limits and speeds must be numbers.")
-    if len(name) < 2 or price < 0 or validity < 1 or min(quota, down, up) < 0 or devices < 1:
-        raise HTTPException(400, "Check package name, price, validity and limits.")
+    price = parse_int_amount(data.get("price", 0), "price", 0, 100_000_000)
+    validity = parse_int_amount(data.get("validity_hours", 24), "validity_hours", 1, 87_600)
+    quota = parse_int_amount(data.get("data_limit_mb", 0), "data_limit_mb", 0, 100_000_000)
+    down = parse_int_amount(data.get("speed_down_kbps", 0), "speed_down_kbps", 0, 100_000_000)
+    up = parse_int_amount(data.get("speed_up_kbps", 0), "speed_up_kbps", 0, 100_000_000)
+    devices = parse_int_amount(data.get("device_limit", 1), "device_limit", 1, 10_000)
+    if len(name) < 2:
+        raise HTTPException(400, "Package name must contain at least two characters.")
     pid = new_id("PKG")
     service_type = str(data.get("service_type", "hotspot")).lower()
     if service_type not in ("hotspot", "pppoe"):
         raise HTTPException(400, "Service type must be hotspot or pppoe.")
+    router_id = str(data.get("router_id") or "").strip() or None
+    ip_pool = str(data.get("ip_pool") or "").strip()[:80]
     with db_conn() as conn:
+        if router_id and not conn.execute("SELECT 1 FROM routers WHERE id=? AND tenant_id=?", (router_id, tid)).fetchone():
+            raise HTTPException(404, "Router not found in this workspace.")
         if service_type == "pppoe":
             require_plan_feature(conn, tid, "pppoe")
-        conn.execute("INSERT INTO packages(id,tenant_id,name,service_type,price_minor,currency,validity_hours,data_limit_mb,speed_down_kbps,speed_up_kbps,device_limit,active,created_at) VALUES(?,?,?,?,?,'UGX',?,?,?,?,?,1,?)",
-                     (pid, tid, name, service_type, price, validity, quota, down, up, devices, now_iso()))
+        conn.execute("INSERT INTO packages(id,tenant_id,name,service_type,price_minor,currency,validity_hours,data_limit_mb,speed_down_kbps,speed_up_kbps,device_limit,router_id,ip_pool,active,created_at) VALUES(?,?,?,?,?,'UGX',?,?,?,?,?,?,?,1,?)",
+                     (pid, tid, name[:120], service_type, price, validity, quota, down, up, devices, router_id, ip_pool, now_iso()))
         audit(conn, user, "package_created", "package", pid)
     return {"success": True, "id": pid}
 
@@ -1403,7 +1641,7 @@ def add_package(request: Request, data: dict, user: dict = Depends(need_roles("o
 def update_package(package_id: str, request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin", "finance"))):
     csrf_check(request)
     tid = tenant_user(user)
-    allowed = {"name", "active", "validity_hours", "data_limit_mb", "speed_down_kbps", "speed_up_kbps", "device_limit", "price_minor"}
+    allowed = {"name", "active", "validity_hours", "data_limit_mb", "speed_down_kbps", "speed_up_kbps", "device_limit", "price_minor", "router_id", "ip_pool"}
     raw = {k: data[k] for k in allowed if k in data}
     if not raw:
         raise HTTPException(400, "No package fields supplied.")
@@ -1415,22 +1653,43 @@ def update_package(package_id: str, request: Request, data: dict, user: dict = D
         fields["name"] = name[:120]
     if "active" in raw:
         fields["active"] = 1 if bool(raw["active"]) else 0
+    if "ip_pool" in raw:
+        fields["ip_pool"] = str(raw["ip_pool"] or "").strip()[:80]
+    if "router_id" in raw:
+        fields["router_id"] = str(raw["router_id"] or "").strip() or None
     int_mins = {"price_minor": 0, "validity_hours": 1, "data_limit_mb": 0, "speed_down_kbps": 0, "speed_up_kbps": 0, "device_limit": 1}
     for key, minimum in int_mins.items():
         if key in raw:
-            try:
-                val = int(raw[key])
-            except (TypeError, ValueError):
-                raise HTTPException(400, f"{key} must be an integer.")
-            if val < minimum:
-                raise HTTPException(400, f"{key} must be at least {minimum}.")
-            fields[key] = val
+            fields[key] = parse_int_amount(raw[key], key, minimum, 100_000_000)
     with db_conn() as conn:
+        if fields.get("router_id") and not conn.execute("SELECT 1 FROM routers WHERE id=? AND tenant_id=?", (fields["router_id"], tid)).fetchone():
+            raise HTTPException(404, "Router not found in this workspace.")
         cur = conn.execute("UPDATE packages SET " + ",".join(f"{k}=?" for k in fields) + " WHERE id=? AND tenant_id=?", [*fields.values(), package_id, tid])
         if not cur.rowcount:
             raise HTTPException(404, "Package not found.")
         audit(conn, user, "package_updated", "package", package_id, fields)
     return {"success": True}
+
+
+@app.delete("/api/packages/{package_id}")
+def delete_package(package_id: str, request: Request, user: dict = Depends(need_roles("owner", "admin"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    with db_conn() as conn:
+        if not conn.execute("SELECT 1 FROM packages WHERE id=? AND tenant_id=?", (package_id, tid)).fetchone():
+            raise HTTPException(404, "Package not found.")
+        active_subs = conn.execute("SELECT COUNT(*) n FROM subscriptions WHERE package_id=? AND tenant_id=? AND status='active'", (package_id, tid)).fetchone()["n"]
+        if active_subs:
+            raise HTTPException(409, "Cannot delete a package with active subscriptions. Deactivate it instead.")
+        used_vouchers = conn.execute("SELECT COUNT(*) n FROM vouchers WHERE package_id=? AND tenant_id=?", (package_id, tid)).fetchone()["n"]
+        used_subs = conn.execute("SELECT COUNT(*) n FROM subscriptions WHERE package_id=? AND tenant_id=?", (package_id, tid)).fetchone()["n"]
+        if used_vouchers or used_subs:
+            conn.execute("UPDATE packages SET active=0 WHERE id=? AND tenant_id=?", (package_id, tid))
+            audit(conn, user, "package_deactivated_instead_of_deleted", "package", package_id)
+            return {"success": True, "deactivated": True, "message": "Package has historical records and was deactivated to preserve history."}
+        conn.execute("DELETE FROM packages WHERE id=? AND tenant_id=?", (package_id, tid))
+        audit(conn, user, "package_deleted", "package", package_id)
+    return {"success": True, "deleted": True}
 
 
 # ---------------------------------------------------------------------------
@@ -1448,24 +1707,61 @@ def list_vouchers(user: dict = Depends(need_roles("owner", "admin", "finance", "
 def generate_vouchers(request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin", "agent"))):
     csrf_check(request)
     tid = tenant_user(user)
-    try:
-        count = int(data.get("count", 1))
-    except (ValueError, TypeError):
-        count = 0
+    count = parse_int_amount(data.get("count", 1), "count", 1, 1000)
     package_id = str(data.get("package_id", ""))
-    if count < 1 or count > 1000:
-        raise HTTPException(400, "Generate between 1 and 1,000 vouchers per batch.")
+    assigned_agent = str(data.get("assigned_agent") or "").strip() or None
+    expires_at = str(data.get("expires_at") or "").strip() or None
+    if expires_at:
+        try:
+            datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        except ValueError:
+            raise HTTPException(400, "Invalid voucher expiry timestamp.")
     batch_id = new_id("BATCH")
     created, codes = now_iso(), []
     with db_conn() as conn:
         if not conn.execute("SELECT 1 FROM packages WHERE id=? AND tenant_id=? AND active=1", (package_id, tid)).fetchone():
             raise HTTPException(404, "Active package not found in this workspace.")
+        if assigned_agent and not conn.execute("SELECT 1 FROM agents WHERE id=? AND tenant_id=?", (assigned_agent, tid)).fetchone():
+            raise HTTPException(404, "Agent not found in this workspace.")
         for _ in range(count):
             code = secrets.token_urlsafe(7).replace("-", "").replace("_", "").upper()[:10]
-            conn.execute("INSERT INTO vouchers(code,tenant_id,package_id,batch_id,status,created_at) VALUES(?,?,?,?,'unused',?)", (code, tid, package_id, batch_id, created))
+            conn.execute("INSERT INTO vouchers(code,tenant_id,package_id,batch_id,status,assigned_agent,expires_at,created_at) VALUES(?,?,?,?,'unused',?,?,?)", (code, tid, package_id, batch_id, assigned_agent, expires_at, created))
             codes.append(code)
-        audit(conn, user, "vouchers_generated", "voucher_batch", batch_id, {"count": count, "package_id": package_id})
+        audit(conn, user, "vouchers_generated", "voucher_batch", batch_id, {"count": count, "package_id": package_id, "assigned_agent": assigned_agent})
     return {"success": True, "batch_id": batch_id, "count": len(codes), "codes": codes}
+
+
+@app.post("/api/vouchers/assign-batch")
+def assign_voucher_batch(request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    batch_id = str(data.get("batch_id", "")).strip()
+    agent_id = str(data.get("agent_id", "")).strip() or None
+    if not batch_id:
+        raise HTTPException(400, "batch_id is required.")
+    with db_conn() as conn:
+        if agent_id and not conn.execute("SELECT 1 FROM agents WHERE id=? AND tenant_id=?", (agent_id, tid)).fetchone():
+            raise HTTPException(404, "Agent not found in this workspace.")
+        cur = conn.execute("UPDATE vouchers SET assigned_agent=? WHERE tenant_id=? AND batch_id=? AND status='unused'", (agent_id, tid, batch_id))
+        if not cur.rowcount:
+            raise HTTPException(404, "No unused vouchers found for that batch.")
+        audit(conn, user, "voucher_batch_assigned", "voucher_batch", batch_id, {"agent_id": agent_id, "count": cur.rowcount})
+    return {"success": True, "updated": cur.rowcount}
+
+
+@app.patch("/api/vouchers/{code}")
+def update_voucher(code: str, request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    status = str(data.get("status", "")).strip().lower()
+    if status not in ("unused", "revoked", "expired"):
+        raise HTTPException(400, "Status must be unused, revoked, or expired.")
+    with db_conn() as conn:
+        cur = conn.execute("UPDATE vouchers SET status=? WHERE code=? AND tenant_id=? AND status<>'used'", (status, code.upper(), tid))
+        if not cur.rowcount:
+            raise HTTPException(404, "Unused voucher not found.")
+        audit(conn, user, "voucher_status_changed", "voucher", code.upper(), {"status": status})
+    return {"success": True, "code": code.upper(), "status": status}
 
 
 @app.get("/api/routers")
@@ -1509,6 +1805,8 @@ def save_router_credentials(router_id: str, request: Request, data: dict, user: 
         for key in ("api_username", "api_password", "radius_server", "radius_secret"):
             value = str(data.get(key, "")).strip()
             if value:
+                if key == "radius_server":
+                    value = validate_router_host(value)
                 secrets_data[key] = value
         if not secrets_data.get("api_username") or not secrets_data.get("api_password"):
             raise HTTPException(400, "RouterOS API username and password are required.")
@@ -1520,18 +1818,190 @@ def save_router_credentials(router_id: str, request: Request, data: dict, user: 
     return {"success": True, "message": "Router credentials encrypted and saved. Secret values are never returned by the API."}
 
 
+@app.patch("/api/routers/{router_id}")
+def update_router(router_id: str, request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin", "network_admin"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    fields: dict[str, Any] = {}
+    if "name" in data:
+        name = str(data["name"]).strip()
+        if len(name) < 2:
+            raise HTTPException(400, "Router name must contain at least two characters.")
+        fields["name"] = name[:120]
+    if "host" in data:
+        fields["host"] = validate_router_host(str(data["host"]))
+    if "api_port" in data:
+        fields["api_port"] = parse_int_amount(data["api_port"], "api_port", 1, 65535)
+    if "site" in data:
+        fields["site"] = str(data["site"] or "").strip()[:120]
+    if "auto_provision" in data:
+        fields["auto_provision"] = 1 if bool(data["auto_provision"]) else 0
+    if not fields:
+        raise HTTPException(400, "No router fields supplied.")
+    with db_conn() as conn:
+        cur = conn.execute("UPDATE routers SET " + ",".join(f"{k}=?" for k in fields) + " WHERE id=? AND tenant_id=?", [*fields.values(), router_id, tid])
+        if not cur.rowcount:
+            raise HTTPException(404, "Router not found.")
+        audit(conn, user, "router_updated", "router", router_id, fields)
+    return {"success": True}
+
+
+@app.delete("/api/routers/{router_id}")
+def delete_router(router_id: str, request: Request, user: dict = Depends(need_roles("owner", "admin", "network_admin"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    with db_conn() as conn:
+        cur = conn.execute("DELETE FROM routers WHERE id=? AND tenant_id=?", (router_id, tid))
+        if not cur.rowcount:
+            raise HTTPException(404, "Router not found.")
+        audit(conn, user, "router_deleted", "router", router_id)
+    return {"success": True}
+
+
 def router_api_connection(router: dict, secrets_data: dict):
-    validate_router_host(str(router["host"]))
+    validate_router_host(str(router["host"]), resolve_dns=True)
     try:
         import routeros_api
     except ImportError as exc:
         raise RuntimeError("RouterOS API client is not installed. Install backend/requirements.txt.") from exc
+    use_ssl = bool(router.get("use_ssl", 1))
     pool = routeros_api.RouterOsApiPool(
         router["host"], username=secrets_data["api_username"], password=secrets_data["api_password"],
-        port=int(router["api_port"]), plaintext_login=True, use_ssl=True,
-        ssl_verify=True, ssl_verify_hostname=True,
+        port=int(router["api_port"]), plaintext_login=True, use_ssl=use_ssl,
+        ssl_verify=use_ssl, ssl_verify_hostname=use_ssl,
     )
     return pool, pool.get_api()
+
+
+def send_radius_disconnect(host: str, secret: str, username: str, port: int = 1700, timeout: float = 2.0) -> bool:
+    """Send an RFC 5176 RADIUS Disconnect-Request (Code 40) for a subscriber username."""
+    try:
+        validate_router_host(host)
+    except HTTPException:
+        return False
+    code = 40  # Disconnect-Request
+    identifier = secrets.randbelow(256)
+    user_bytes = username.encode("utf-8")[:253]
+    attr_user = struct.pack("!BB", 1, len(user_bytes) + 2) + user_bytes
+    length = 20 + len(attr_user)
+    header_zero_auth = struct.pack("!BBH16s", code, identifier, length, b"\x00" * 16)
+    authenticator = hashlib.md5(header_zero_auth + attr_user + secret.encode("utf-8")).digest()
+    packet = struct.pack("!BBH16s", code, identifier, length, authenticator) + attr_user
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(timeout)
+        sock.sendto(packet, (host, port))
+        reply, _ = sock.recvfrom(1024)
+        return len(reply) >= 4 and reply[0] == 41  # Disconnect-ACK
+    except Exception:
+        return False
+    finally:
+        sock.close()
+
+
+def disconnect_router_sessions(router: dict, secrets_data: dict, username: str) -> int:
+    """Remove active Hotspot and PPPoE sessions for username on a MikroTik router."""
+    removed = 0
+    pool = None
+    try:
+        pool, api = router_api_connection(router, secrets_data)
+        for path, key in (("/ip/hotspot/active", "user"), ("/ppp/active", "name")):
+            try:
+                res = api.get_resource(path)
+                for row in res.get():
+                    if row.get(key) == username and (row.get(".id") or row.get("id")):
+                        res.remove(id=row.get(".id") or row.get("id"))
+                        removed += 1
+            except Exception as exc:
+                logger.warning("Session disconnect failed on %s for %s: %s", path, username, exc)
+    except Exception as exc:
+        logger.warning("Could not connect to router %s for disconnect: %s", router.get("id"), exc)
+    finally:
+        if pool:
+            try:
+                pool.disconnect()
+            except Exception:
+                pass
+    return removed
+
+
+def sync_routeros_account(conn, tenant_id: str, username: str, password: str, package, enable: bool = True) -> bool:
+    """Provision or toggle a subscriber account directly on the tenant's MikroTik router(s)."""
+    router = None
+    package_dict = dict(package) if package else {}
+    if package_dict.get("router_id"):
+        router = conn.execute(
+            "SELECT r.*, rs.secrets_encrypted FROM routers r JOIN router_secrets rs ON rs.router_id=r.id AND rs.tenant_id=r.tenant_id "
+            "WHERE r.id=? AND r.tenant_id=? AND r.status='online' AND r.auto_provision=1",
+            (package_dict["router_id"], tenant_id),
+        ).fetchone()
+    if not router:
+        router = conn.execute(
+            "SELECT r.*, rs.secrets_encrypted FROM routers r JOIN router_secrets rs ON rs.router_id=r.id AND rs.tenant_id=r.tenant_id "
+            "WHERE r.tenant_id=? AND r.status='online' AND r.auto_provision=1 ORDER BY r.last_seen DESC LIMIT 1",
+            (tenant_id,),
+        ).fetchone()
+    if not router:
+        return False
+    secrets_data = decrypt_json(router["secrets_encrypted"])
+    service_type = str(package_dict.get("service_type", "hotspot"))
+    pool = None
+    try:
+        pool, api = router_api_connection(dict(router), secrets_data)
+        path = "/ip/hotspot/user" if service_type == "hotspot" else "/ppp/secret"
+        res = api.get_resource(path)
+        existing = next((row for row in res.get() if row.get("name") == username), None)
+        down = int(package_dict.get("speed_down_kbps") or 0)
+        up = int(package_dict.get("speed_up_kbps") or 0)
+        rate = f"{max(1, up)}k/{max(1, down)}k" if (down or up) else ""
+        if existing and (existing.get(".id") or existing.get("id")):
+            params = {"id": existing.get(".id") or existing.get("id"), "disabled": "no" if enable else "yes"}
+            if enable and password:
+                params["password"] = password
+            res.set(**params)
+        elif enable:
+            add_params = {"name": username, "password": password}
+            if service_type == "hotspot" and rate:
+                add_params["limit-uptime"] = f"{int(package_dict.get('validity_hours', 24))}h"
+            if service_type == "pppoe":
+                add_params["service"] = "pppoe"
+            res.add(**add_params)
+        if not enable:
+            disconnect_router_sessions(dict(router), secrets_data, username)
+            if secrets_data.get("radius_secret"):
+                send_radius_disconnect(str(router["host"]), secrets_data["radius_secret"], username)
+        return True
+    except Exception as exc:
+        logger.warning("RouterOS account sync failed for %s: %s", username, exc)
+        return False
+    finally:
+        if pool:
+            try:
+                pool.disconnect()
+            except Exception:
+                pass
+
+
+@app.post("/api/routers/{router_id}/disconnect-session")
+def router_disconnect_session(router_id: str, request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin", "network_admin"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    username = str(data.get("username", "")).strip()
+    if not username:
+        raise HTTPException(400, "username is required.")
+    with db_conn() as conn:
+        router = conn.execute("SELECT * FROM routers WHERE id=? AND tenant_id=?", (router_id, tid)).fetchone()
+        saved = conn.execute("SELECT secrets_encrypted FROM router_secrets WHERE router_id=? AND tenant_id=?", (router_id, tid)).fetchone()
+    if not router or not saved:
+        raise HTTPException(404, "Router and saved API credentials are required.")
+    secrets_data = decrypt_json(saved["secrets_encrypted"])
+    removed = disconnect_router_sessions(dict(router), secrets_data, username)
+    coa_ack = False
+    if secrets_data.get("radius_secret"):
+        coa_ack = send_radius_disconnect(str(router["host"]), secrets_data["radius_secret"], username)
+    with db_conn() as conn:
+        audit(conn, user, "router_session_disconnected", "router", router_id, {"username": username, "removed": removed, "coa_ack": coa_ack})
+    return {"success": True, "username": username, "removed": removed, "coa_ack": coa_ack}
 
 
 @app.post("/api/routers/{router_id}/test")
@@ -1676,11 +2146,15 @@ def configure_router_radius(router_id: str, request: Request, user: dict = Depen
         if DATABASE_URL and os.getenv("RIS_RADIUS_SQL_ENABLED", "false").lower() == "true":
             with db_conn() as conn:
                 nasname = str(router["host"]).strip()
+                owner_desc = f"RIS tenant {tid}"
                 conn.execute("SAVEPOINT radius_nas")
                 try:
-                    conn.execute("DELETE FROM nas WHERE nasname=?", (nasname,))
+                    other = conn.execute("SELECT description FROM nas WHERE nasname=?", (nasname,)).fetchone()
+                    if other and other["description"] and other["description"] != owner_desc:
+                        raise HTTPException(409, "This router NAS address is already registered to another workspace.")
+                    conn.execute("DELETE FROM nas WHERE nasname=? AND description=?", (nasname, owner_desc))
                     conn.execute("INSERT INTO nas(nasname,shortname,type,secret,description) VALUES(?,?,'other',?,?)",
-                                 (nasname, slugify(str(router["name"]))[:32] or "ris-router", config["radius_secret"], f"RIS tenant {tid}"))
+                                 (nasname, slugify(str(router["name"]))[:32] or "ris-router", config["radius_secret"], owner_desc))
                     conn.execute("RELEASE SAVEPOINT radius_nas")
                 except Exception:
                     conn.execute("ROLLBACK TO SAVEPOINT radius_nas")
@@ -1717,18 +2191,70 @@ def add_agent(request: Request, data: dict, user: dict = Depends(need_roles("own
     csrf_check(request)
     tid = tenant_user(user)
     name = str(data.get("name", "")).strip()
-    try:
-        commission = float(data.get("commission_rate", 0))
-    except (TypeError, ValueError):
-        raise HTTPException(400, "Commission must be numeric.")
-    if len(name) < 2 or not 0 <= commission <= 100:
+    commission = parse_decimal_rate(data.get("commission_rate", 0), "commission_rate", 0.0, 100.0)
+    if len(name) < 2:
         raise HTTPException(400, "Enter an agent name and commission between 0 and 100%.")
     aid = new_id("AGT")
     with db_conn() as conn:
         require_plan_feature(conn, tid, "agents")
-        conn.execute("INSERT INTO agents(id,tenant_id,name,phone,commission_rate,status,created_at) VALUES(?,?,?,?,?,'active',?)", (aid, tid, name, normalize_phone(data.get("phone")), commission, now_iso()))
+        conn.execute("INSERT INTO agents(id,tenant_id,name,phone,commission_rate,balance_minor,status,created_at) VALUES(?,?,?,?,?,0,'active',?)", (aid, tid, name, normalize_phone(data.get("phone")), commission, now_iso()))
         audit(conn, user, "agent_created", "agent", aid)
     return {"success": True, "id": aid}
+
+
+def credit_agent_commission(conn, tenant_id: str, agent_id: str | None, sale_amount_minor: int, reference: str, note: str) -> int:
+    if not agent_id or sale_amount_minor <= 0:
+        return 0
+    agent = conn.execute("SELECT id,commission_rate,balance_minor FROM agents WHERE id=? AND tenant_id=? AND status='active'", (agent_id, tenant_id)).fetchone()
+    if not agent:
+        return 0
+    commission = int(round(Decimal(str(sale_amount_minor)) * (Decimal(str(agent["commission_rate"])) / Decimal("100"))))
+    if commission <= 0:
+        return 0
+    new_balance = int(agent["balance_minor"] or 0) + commission
+    conn.execute("UPDATE agents SET balance_minor=? WHERE id=? AND tenant_id=?", (new_balance, agent_id, tenant_id))
+    conn.execute(
+        "INSERT INTO agent_transactions(id,tenant_id,agent_id,kind,amount_minor,balance_after_minor,reference,note,created_at) VALUES(?,?,?,'commission',?,?,?,?,?)",
+        (new_id("ATX"), tenant_id, agent_id, commission, new_balance, reference, note, now_iso()),
+    )
+    return commission
+
+
+@app.post("/api/agents/{agent_id}/topup")
+def agent_wallet_adjust(agent_id: str, request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin", "finance"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    kind = str(data.get("kind", "credit")).strip().lower()
+    if kind not in ("credit", "payout"):
+        raise HTTPException(400, "kind must be credit or payout.")
+    amount = parse_int_amount(data.get("amount_minor", data.get("amount", 0)), "amount", 1, 100_000_000)
+    note = str(data.get("note", "")).strip()[:200]
+    with db_conn() as conn:
+        agent = conn.execute("SELECT * FROM agents WHERE id=? AND tenant_id=?", (agent_id, tid)).fetchone()
+        if not agent:
+            raise HTTPException(404, "Agent not found.")
+        current_bal = int(agent["balance_minor"] or 0)
+        if kind == "payout" and amount > current_bal:
+            raise HTTPException(400, "Payout amount exceeds agent wallet balance.")
+        new_bal = current_bal + amount if kind == "credit" else current_bal - amount
+        conn.execute("UPDATE agents SET balance_minor=? WHERE id=? AND tenant_id=?", (new_bal, agent_id, tid))
+        tx_id = new_id("ATX")
+        conn.execute(
+            "INSERT INTO agent_transactions(id,tenant_id,agent_id,kind,amount_minor,balance_after_minor,reference,note,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (tx_id, tid, agent_id, kind, amount, new_bal, tx_id, note or f"Manual {kind}", now_iso()),
+        )
+        audit(conn, user, f"agent_wallet_{kind}", "agent", agent_id, {"amount_minor": amount, "balance_after_minor": new_bal})
+    return {"success": True, "balance_minor": new_bal, "transaction_id": tx_id}
+
+
+@app.get("/api/agents/{agent_id}/transactions")
+def agent_transactions(agent_id: str, user: dict = Depends(need_roles("owner", "admin", "finance", "agent"))):
+    tid = tenant_user(user)
+    with db_conn() as conn:
+        if not conn.execute("SELECT 1 FROM agents WHERE id=? AND tenant_id=?", (agent_id, tid)).fetchone():
+            raise HTTPException(404, "Agent not found.")
+        rows = conn.execute("SELECT * FROM agent_transactions WHERE tenant_id=? AND agent_id=? ORDER BY created_at DESC LIMIT 200", (tid, agent_id)).fetchall()
+    return {"success": True, "items": [dict(r) for r in rows]}
 
 
 # ---------------------------------------------------------------------------
@@ -1747,19 +2273,66 @@ def add_invoice(request: Request, data: dict, user: dict = Depends(need_roles("o
     csrf_check(request)
     tid = tenant_user(user)
     cid = str(data.get("customer_id", ""))
-    try:
-        amount = int(round(float(data.get("amount", 0))))
-    except (TypeError, ValueError):
-        raise HTTPException(400, "Invoice amount must be numeric.")
-    if amount <= 0:
-        raise HTTPException(400, "Invoice amount must be greater than zero.")
+    amount = parse_int_amount(data.get("amount", 0), "amount", 1, 100_000_000)
+    package_id = str(data.get("package_id") or "").strip() or None
     iid = new_id("INV")
     with db_conn() as conn:
         if not conn.execute("SELECT 1 FROM customers WHERE id=? AND tenant_id=?", (cid, tid)).fetchone():
             raise HTTPException(404, "Customer not found in this workspace.")
-        conn.execute("INSERT INTO invoices(id,tenant_id,customer_id,amount_minor,currency,status,due_at,created_at) VALUES(?,?,?,?,'UGX','unpaid',?,?)", (iid, tid, cid, amount, data.get("due_at"), now_iso()))
+        if package_id and not conn.execute("SELECT 1 FROM packages WHERE id=? AND tenant_id=?", (package_id, tid)).fetchone():
+            raise HTTPException(404, "Package not found in this workspace.")
+        conn.execute("INSERT INTO invoices(id,tenant_id,customer_id,package_id,amount_minor,currency,status,due_at,created_at) VALUES(?,?,?,?,?,'UGX','unpaid',?,?)", (iid, tid, cid, package_id, amount, data.get("due_at"), now_iso()))
         audit(conn, user, "invoice_created", "invoice", iid)
     return {"success": True, "id": iid}
+
+
+@app.post("/api/invoices/{invoice_id}/pay")
+def pay_invoice_manually(invoice_id: str, request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin", "finance"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    provider = str(data.get("provider", "cash")).strip().lower()
+    if provider not in ("cash", "manual", "mtn_momo", "airtel_money", "bank"):
+        raise HTTPException(400, "Unsupported manual payment method.")
+    reference = str(data.get("reference") or "").strip() or f"MAN-{uuid.uuid4().hex[:12].upper()}"
+    with db_conn() as conn:
+        invoice = conn.execute("SELECT * FROM invoices WHERE id=? AND tenant_id=?", (invoice_id, tid)).fetchone()
+        if not invoice:
+            raise HTTPException(404, "Invoice not found.")
+        if invoice["status"] == "paid":
+            raise HTTPException(409, "Invoice is already paid.")
+        if invoice["status"] == "cancelled":
+            raise HTTPException(409, "Cannot pay a cancelled invoice.")
+        payment = conn.execute("SELECT * FROM payments WHERE invoice_id=? AND tenant_id=? AND status='pending' ORDER BY created_at DESC LIMIT 1", (invoice_id, tid)).fetchone()
+        if payment:
+            payment_dict = dict(payment)
+        else:
+            payment_id = new_id("PAY")
+            try:
+                conn.execute(
+                    "INSERT INTO payments(id,tenant_id,customer_id,invoice_id,amount_minor,currency,provider,reference,status,created_at) VALUES(?,?,?,?,?,?,?,?,'pending',?)",
+                    (payment_id, tid, invoice["customer_id"], invoice_id, invoice["amount_minor"], invoice["currency"], provider, reference, now_iso()),
+                )
+            except sqlite3.IntegrityError:
+                raise HTTPException(409, "That payment reference has already been recorded.")
+            payment_dict = dict(conn.execute("SELECT * FROM payments WHERE id=? AND tenant_id=?", (payment_id, tid)).fetchone())
+        settled = settle_customer_payment(conn, payment_dict, provider, reference)
+        audit(conn, user, "invoice_paid_manually", "invoice", invoice_id, {"provider": provider, "reference": reference})
+    return {"success": True, "payment_id": payment_dict["id"], "reference": payment_dict["reference"], **settled}
+
+
+@app.patch("/api/invoices/{invoice_id}")
+def update_invoice(invoice_id: str, request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin", "finance"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    status = str(data.get("status", "")).strip().lower()
+    if status != "cancelled":
+        raise HTTPException(400, "Only cancelling unpaid invoices is supported.")
+    with db_conn() as conn:
+        cur = conn.execute("UPDATE invoices SET status='cancelled' WHERE id=? AND tenant_id=? AND status='unpaid'", (invoice_id, tid))
+        if not cur.rowcount:
+            raise HTTPException(404, "Unpaid invoice not found.")
+        audit(conn, user, "invoice_cancelled", "invoice", invoice_id)
+    return {"success": True, "status": "cancelled"}
 
 
 @app.get("/api/payments")
@@ -1820,42 +2393,85 @@ def ensure_network_account(conn, tenant_id: str, customer_id: str, service_type:
         account_id = row["id"]
     else:
         tenant = conn.execute("SELECT slug FROM tenants WHERE id=?", (tenant_id,)).fetchone()
-        username = f"{tenant['slug'][:12]}_{customer_id[-8:].lower()}"
+        base_user = f"{tenant['slug'][:10]}_{tenant_id[-4:].lower()}_{customer_id[-8:].lower()}"
+        username = base_user
+        collision = conn.execute("SELECT tenant_id FROM network_accounts WHERE username=?", (username,)).fetchone()
+        if collision and collision["tenant_id"] != tenant_id:
+            username = f"{base_user}_{secrets.token_hex(2)}"
         password = secrets.token_urlsafe(12)[:16]
         account_id = new_id("NET")
         conn.execute("INSERT INTO network_accounts(id,tenant_id,customer_id,username,password_encrypted,service_type,status,provision_status,created_at,updated_at) VALUES(?,?,?,?,?,?,'active','pending',?,?)",
                      (account_id, tenant_id, customer_id, username, encrypt_json({"password": password}), service_type, now_iso(), now_iso()))
     provision_status = sync_radius_account(conn, tenant_id, username, password, package)
+    routeros_synced = sync_routeros_account(conn, tenant_id, username, password, package, enable=True)
+    if provision_status == "not_configured" and routeros_synced:
+        provision_status = "provisioned_routeros"
     conn.execute("UPDATE network_accounts SET provision_status=?,updated_at=? WHERE id=?", (provision_status, now_iso(), account_id))
-    return {"id": account_id, "username": username, "provision_status": provision_status}
+    return {"id": account_id, "username": username, "password": password, "provision_status": provision_status}
 
 
 def set_customer_network_state(conn, tenant_id: str, customer_id: str, status: str) -> None:
-    """Synchronize local network-account state and RADIUS SQL authorization rows.
-
-    Removing RADIUS authorization prevents new authentications. Existing live
-    sessions require CoA/Disconnect support, which is not yet implemented here.
-    """
+    """Synchronize local network-account state, RADIUS SQL authorization rows, and RouterOS."""
     accounts = conn.execute("SELECT * FROM network_accounts WHERE customer_id=? AND tenant_id=?", (customer_id, tenant_id)).fetchall()
+    customer = conn.execute("SELECT package_id FROM customers WHERE id=? AND tenant_id=?", (customer_id, tenant_id)).fetchone()
+    package = conn.execute("SELECT * FROM packages WHERE id=? AND tenant_id=?", (customer["package_id"], tenant_id)).fetchone() if customer and customer["package_id"] else None
     for account in accounts:
         if status in ("suspended", "archived"):
-            conn.execute("UPDATE network_accounts SET status='suspended',provision_status=CASE WHEN provision_status IN ('provisioned','suspended') THEN 'suspended' ELSE provision_status END,updated_at=? WHERE id=?", (now_iso(), account["id"]))
+            conn.execute("UPDATE network_accounts SET status='suspended',provision_status=CASE WHEN provision_status IN ('provisioned','provisioned_routeros','suspended') THEN 'suspended' ELSE provision_status END,updated_at=? WHERE id=?", (now_iso(), account["id"]))
             if DATABASE_URL and os.getenv("RIS_RADIUS_SQL_ENABLED", "false").lower() == "true":
                 conn.execute("DELETE FROM radcheck WHERE username=?", (account["username"],))
                 conn.execute("DELETE FROM radreply WHERE username=?", (account["username"],))
+            try:
+                password = decrypt_json(account["password_encrypted"])["password"]
+                sync_routeros_account(conn, tenant_id, account["username"], password, package or {"service_type": account["service_type"]}, enable=False)
+            except Exception:
+                logger.warning("Could not suspend RouterOS account %s", account["username"])
         elif status == "active":
-            customer = conn.execute("SELECT package_id FROM customers WHERE id=? AND tenant_id=?", (customer_id, tenant_id)).fetchone()
-            package = conn.execute("SELECT * FROM packages WHERE id=? AND tenant_id=? AND active=1", (customer["package_id"], tenant_id)).fetchone() if customer and customer["package_id"] else None
-            if package and DATABASE_URL and os.getenv("RIS_RADIUS_SQL_ENABLED", "false").lower() == "true":
+            active_pkg = conn.execute("SELECT * FROM packages WHERE id=? AND tenant_id=? AND active=1", (customer["package_id"], tenant_id)).fetchone() if customer and customer["package_id"] else None
+            if active_pkg and DATABASE_URL and os.getenv("RIS_RADIUS_SQL_ENABLED", "false").lower() == "true":
                 try:
                     password = decrypt_json(account["password_encrypted"])["password"]
-                    provision_status = sync_radius_account(conn, tenant_id, account["username"], password, package)
+                    provision_status = sync_radius_account(conn, tenant_id, account["username"], password, active_pkg)
                 except Exception:
                     logger.exception("Could not reactivate RADIUS account %s", account["username"])
                     provision_status = "failed"
             else:
                 provision_status = account["provision_status"]
+            if active_pkg:
+                try:
+                    password = decrypt_json(account["password_encrypted"])["password"]
+                    if sync_routeros_account(conn, tenant_id, account["username"], password, active_pkg, enable=True) and provision_status == "not_configured":
+                        provision_status = "provisioned_routeros"
+                except Exception:
+                    logger.warning("Could not reactivate RouterOS account %s", account["username"])
             conn.execute("UPDATE network_accounts SET status='active',provision_status=?,updated_at=? WHERE id=?", (provision_status, now_iso(), account["id"]))
+
+
+def find_or_create_portal_customer(conn, tenant_id: str, name: str, phone: str, service_type: str, package_id: str, stamp: str) -> str:
+    """Reuse an existing customer record for a returning phone number instead of crashing with IntegrityError."""
+    if phone:
+        existing = conn.execute("SELECT id,status FROM customers WHERE tenant_id=? AND phone=?", (tenant_id, phone)).fetchone()
+        if existing:
+            new_status = "active" if existing["status"] == "pending" else existing["status"]
+            conn.execute("UPDATE customers SET package_id=?,status=? WHERE id=? AND tenant_id=?", (package_id, new_status, existing["id"], tenant_id))
+            return existing["id"]
+    customer_id = new_id("CUS")
+    conn.execute(
+        "INSERT INTO customers(id,tenant_id,name,email,phone,status,service_type,package_id,created_at) VALUES(?,?,?,'',?,'active',?,?,?)",
+        (customer_id, tenant_id, name, phone, service_type, package_id, stamp),
+    )
+    return customer_id
+
+
+def tenant_has_live_network(conn, tenant_id: str) -> bool:
+    if DATABASE_URL and os.getenv("RIS_RADIUS_SQL_ENABLED", "false").lower() == "true":
+        return True
+    row = conn.execute(
+        "SELECT 1 FROM routers r JOIN router_secrets rs ON rs.router_id=r.id AND rs.tenant_id=r.tenant_id "
+        "WHERE r.tenant_id=? AND r.status='online' LIMIT 1",
+        (tenant_id,),
+    ).fetchone()
+    return bool(row)
 
 
 def activate_subscription(conn: sqlite3.Connection, tenant_id: str, customer_id: str, package_id: str, payment_id: str) -> str:
@@ -1914,6 +2530,18 @@ def update_tenant_captive_portal(request: Request, data: dict, user: dict = Depe
     return {"success": True, "enabled": bool(enabled), "config": current, "message": "Captive portal settings saved."}
 
 
+@app.get("/api/public/portal-by-host")
+def public_portal_by_host(host: str = ""):
+    cleaned = host.strip().lower().split(":")[0]
+    if not cleaned:
+        raise HTTPException(400, "host parameter is required.")
+    with db_conn() as conn:
+        tenant = conn.execute("SELECT slug FROM tenants WHERE lower(custom_domain)=? AND status IN ('trial','active')", (cleaned,)).fetchone()
+    if not tenant:
+        raise HTTPException(404, "No ISP portal is mapped to this domain.")
+    return public_captive_portal(tenant["slug"])
+
+
 @app.get("/api/public/portal/{tenant_slug}")
 def public_captive_portal(tenant_slug: str):
     with db_conn() as conn:
@@ -1925,7 +2553,18 @@ def public_captive_portal(tenant_slug: str):
             raise HTTPException(404, "This ISP has temporarily disabled its customer portal.")
         config = json.loads(portal["config_json"] or "{}") if portal else {}
         packages = conn.execute("SELECT id,name,service_type,price_minor,currency,validity_hours,data_limit_mb,speed_down_kbps,speed_up_kbps,device_limit FROM packages WHERE tenant_id=? AND active=1 AND service_type='hotspot' ORDER BY price_minor", (tenant["id"],)).fetchall()
-    return {"success": True, "tenant": {"name": tenant["name"], "brand_name": tenant["brand_name"] or tenant["name"], "slug": tenant["slug"], "currency": tenant["currency"]}, "config": config, "packages": [dict(x) for x in packages], "trial_mode": ENVIRONMENT != "production" and PAYMENT_MODE == "demo"}
+        statuses = provider_status(conn, tenant["id"])
+        live_payments = [p for p in ("mtn_momo", "airtel_money", "flutterwave") if statuses.get(p, {}).get("configured")]
+        live_network_ready = tenant_has_live_network(conn, tenant["id"])
+    return {
+        "success": True,
+        "tenant": {"name": tenant["name"], "brand_name": tenant["brand_name"] or tenant["name"], "slug": tenant["slug"], "currency": tenant["currency"]},
+        "config": config,
+        "packages": [dict(x) for x in packages],
+        "trial_mode": ENVIRONMENT != "production" and PAYMENT_MODE == "demo",
+        "live_payments": live_payments,
+        "live_network_ready": live_network_ready,
+    }
 
 
 @app.post("/api/public/portal/{tenant_slug}/purchase")
@@ -1948,10 +2587,10 @@ def public_portal_purchase(tenant_slug: str, request: Request, data: dict):
         package = conn.execute("SELECT * FROM packages WHERE id=? AND tenant_id=? AND active=1 AND service_type='hotspot'", (package_id, tenant["id"])).fetchone()
         if not package:
             raise HTTPException(404, "This internet package is unavailable.")
-        customer_id, invoice_id, payment_id = new_id("CUS"), new_id("INV"), new_id("PAY")
+        invoice_id, payment_id = new_id("INV"), new_id("PAY")
         reference = "TRIAL-" + uuid.uuid4().hex[:12].upper()
         stamp = now_iso()
-        conn.execute("INSERT INTO customers(id,tenant_id,name,email,phone,status,service_type,package_id,created_at) VALUES(?,?,?,'',?,'active','hotspot',?,?)", (customer_id, tenant["id"], name, phone, package["id"], stamp))
+        customer_id = find_or_create_portal_customer(conn, tenant["id"], name, phone, "hotspot", package["id"], stamp)
         conn.execute("INSERT INTO invoices(id,tenant_id,customer_id,package_id,amount_minor,currency,status,created_at) VALUES(?,?,?,?,?,?,'unpaid',?)", (invoice_id, tenant["id"], customer_id, package["id"], package["price_minor"], package["currency"], stamp))
         conn.execute("INSERT INTO payments(id,tenant_id,customer_id,invoice_id,amount_minor,currency,provider,reference,status,created_at) VALUES(?,?,?,?,?,?, 'trial_demo',?,'pending',?)", (payment_id, tenant["id"], customer_id, invoice_id, package["price_minor"], package["currency"], reference, stamp))
         demo_token = secrets.token_urlsafe(32)
@@ -1998,34 +2637,53 @@ def public_portal_demo_confirm(tenant_slug: str, payment_id: str, request: Reque
 def public_portal_redeem_voucher(tenant_slug: str, request: Request, data: dict):
     csrf_check(request)
     enforce_rate_limit(f"portal_voucher:{client_ip(request)}:{tenant_slug}", 10, 300, "Too many voucher attempts. Please wait a few minutes.")
-    if ENVIRONMENT == "production" or PAYMENT_MODE != "demo":
-        raise HTTPException(403, "Live voucher authentication is not enabled until router/RADIUS provisioning is configured and verified.")
+    is_demo = ENVIRONMENT != "production" and PAYMENT_MODE == "demo"
     code = re.sub(r"[^A-Za-z0-9-]", "", str(data.get("code", "")).strip()).upper()
-    name = str(data.get("name", "Trial customer")).strip()[:120] or "Trial customer"
+    name = str(data.get("name", "Hotspot customer")).strip()[:120] or "Hotspot customer"
+    phone = normalize_phone(data.get("phone", ""))
     if not code:
         raise HTTPException(400, "Enter a voucher code.")
     with db_conn() as conn:
         tenant = conn.execute("SELECT id FROM tenants WHERE slug=? AND status IN ('trial','active')", (tenant_slug,)).fetchone()
         if not tenant:
             raise HTTPException(404, "ISP portal not found.")
-        voucher = conn.execute("SELECT v.*,p.name AS package_name,p.validity_hours,p.data_limit_mb,p.price_minor,p.currency,p.service_type FROM vouchers v JOIN packages p ON p.id=v.package_id AND p.tenant_id=v.tenant_id WHERE v.code=? AND v.tenant_id=? AND v.status='unused' AND p.active=1", (code, tenant["id"])).fetchone()
+        live_ready = tenant_has_live_network(conn, tenant["id"])
+        if not is_demo and not live_ready:
+            raise HTTPException(403, "Live voucher authentication is not enabled until router/RADIUS provisioning is configured and verified.")
+        voucher = conn.execute("SELECT v.*,p.name AS package_name,p.validity_hours,p.data_limit_mb,p.price_minor,p.currency,p.service_type,p.speed_down_kbps,p.speed_up_kbps,p.device_limit,p.router_id FROM vouchers v JOIN packages p ON p.id=v.package_id AND p.tenant_id=v.tenant_id WHERE v.code=? AND v.tenant_id=? AND v.status='unused' AND p.active=1", (code, tenant["id"])).fetchone()
         if not voucher:
             raise HTTPException(400, "Voucher is invalid, already used or unavailable.")
         if voucher["expires_at"] and datetime.fromisoformat(voucher["expires_at"]) < datetime.now(timezone.utc):
             conn.execute("UPDATE vouchers SET status='expired' WHERE code=? AND tenant_id=?", (code, tenant["id"]))
             raise HTTPException(410, "This voucher has expired.")
-        customer_id = new_id("CUS"); stamp=now_iso(); sub_id=new_id("SUB")
-        claim = conn.execute("UPDATE vouchers SET status='used',redeemed_by=? WHERE code=? AND tenant_id=? AND status='unused'", (customer_id,code,tenant["id"]))
+        stamp = now_iso()
+        sub_id = new_id("SUB")
+        customer_id = find_or_create_portal_customer(conn, tenant["id"], name, phone, voucher["service_type"], voucher["package_id"], stamp)
+        claim = conn.execute("UPDATE vouchers SET status='used',redeemed_by=?,redeemed_at=? WHERE code=? AND tenant_id=? AND status='unused'", (customer_id, stamp, code, tenant["id"]))
         if claim.rowcount != 1:
             raise HTTPException(409, "Voucher has already been redeemed.")
-        conn.execute("INSERT INTO customers(id,tenant_id,name,email,phone,status,service_type,package_id,created_at) VALUES(?,?,?,'','','active',?,?,?)", (customer_id,tenant["id"],name,voucher["service_type"],voucher["package_id"],stamp))
-        starts=datetime.now(timezone.utc); expires=starts+timedelta(hours=int(voucher["validity_hours"]))
-        conn.execute("INSERT INTO subscriptions(id,tenant_id,customer_id,package_id,status,starts_at,expires_at,data_limit_mb,data_used_mb,created_at) VALUES(?,?,?,?,'active',?,?,?,0,?)", (sub_id,tenant["id"],customer_id,voucher["package_id"],starts.isoformat(),expires.isoformat(),voucher["data_limit_mb"],stamp))
-        conn.execute("UPDATE customers SET package_id=? WHERE id=? AND tenant_id=?", (voucher["package_id"],customer_id,tenant["id"]))
-        session_id=new_id("PSN")
-        conn.execute("INSERT INTO portal_sessions(id,tenant_id,customer_id,subscription_id,source,status,started_at,expires_at) VALUES(?,?,?,?,'voucher_trial','active',?,?)", (session_id,tenant["id"],customer_id,sub_id,starts.isoformat(),expires.isoformat()))
-        audit(conn,None,"trial_voucher_redeemed","voucher",code,{"tenant_id":tenant["id"],"customer_id":customer_id})
-    return {"success":True,"status":"active","package":voucher["package_name"],"expires_at":expires.isoformat(),"session_id":session_id,"message":"TRIAL VOUCHER ACCEPTED: the test subscription is active. No router was configured or changed."}
+        starts = datetime.now(timezone.utc)
+        expires = starts + timedelta(hours=int(voucher["validity_hours"]))
+        conn.execute("INSERT INTO subscriptions(id,tenant_id,customer_id,package_id,status,starts_at,expires_at,data_limit_mb,data_used_mb,created_at) VALUES(?,?,?,?,'active',?,?,?,0,?)", (sub_id, tenant["id"], customer_id, voucher["package_id"], starts.isoformat(), expires.isoformat(), voucher["data_limit_mb"], stamp))
+        conn.execute("UPDATE customers SET package_id=? WHERE id=? AND tenant_id=?", (voucher["package_id"], customer_id, tenant["id"]))
+        network_credentials = None
+        if live_ready:
+            acct = ensure_network_account(conn, tenant["id"], customer_id, str(voucher["service_type"]), voucher)
+            network_credentials = {"username": acct["username"], "password": acct["password"], "provision_status": acct["provision_status"]}
+        if voucher["assigned_agent"]:
+            credit_agent_commission(conn, tenant["id"], voucher["assigned_agent"], int(voucher["price_minor"]), code, f"Voucher {code} redeemed")
+        session_id = new_id("PSN")
+        conn.execute("INSERT INTO portal_sessions(id,tenant_id,customer_id,subscription_id,source,status,started_at,expires_at) VALUES(?,?,?,?,?,'active',?,?)", (session_id, tenant["id"], customer_id, sub_id, "voucher_live" if live_ready else "voucher_trial", starts.isoformat(), expires.isoformat()))
+        audit(conn, None, "voucher_redeemed" if live_ready else "trial_voucher_redeemed", "voucher", code, {"tenant_id": tenant["id"], "customer_id": customer_id, "live": live_ready})
+    msg = (
+        "VOUCHER ACCEPTED: your internet account is active."
+        if live_ready
+        else "TRIAL VOUCHER ACCEPTED: the test subscription is active. No router was configured or changed."
+    )
+    resp = {"success": True, "status": "active", "package": voucher["package_name"], "expires_at": expires.isoformat(), "session_id": session_id, "message": msg}
+    if network_credentials:
+        resp["network_credentials"] = network_credentials
+    return resp
 
 
 @app.post("/api/portal/purchase")
@@ -2054,20 +2712,18 @@ def demo_confirm_payment(payment_id: str, request: Request, user: dict = Depends
         payment = conn.execute("SELECT * FROM payments WHERE id=? AND tenant_id=?", (payment_id, tid)).fetchone()
         if not payment:
             raise HTTPException(404, "Payment not found.")
-        if payment["status"] == "paid":
-            return {"success": True, "message": "Payment was already confirmed.", "status": "paid"}
         if user["role"] == "customer":
             customer = conn.execute("SELECT id FROM customers WHERE user_id=? AND tenant_id=?", (user["id"], tid)).fetchone()
             if not customer or customer["id"] != payment["customer_id"]:
                 raise HTTPException(403, "You can only confirm your own development payment.")
-        conn.execute("UPDATE payments SET status='paid',paid_at=? WHERE id=?", (now_iso(), payment_id))
-        conn.execute("UPDATE invoices SET status='paid' WHERE id=?", (payment["invoice_id"],))
-        invoice = conn.execute("SELECT package_id FROM invoices WHERE id=?", (payment["invoice_id"],)).fetchone()
-        subscription_id = None
-        if invoice and invoice["package_id"]:
-            subscription_id = activate_subscription(conn, tid, payment["customer_id"], invoice["package_id"], payment_id)
-        audit(conn, user, "development_payment_confirmed", "payment", payment_id, {"subscription_id": subscription_id})
-    return {"success": True, "status": "paid", "subscription_id": subscription_id, "message": "DEVELOPMENT SIMULATION ONLY: service record activated in the RIS database. No real money was collected and no router was changed."}
+        elif user["role"] not in ("owner", "admin", "finance"):
+            raise HTTPException(403, "You do not have permission to confirm payments.")
+        if payment["status"] == "paid":
+            existing = conn.execute("SELECT id FROM subscriptions WHERE payment_id=? AND tenant_id=?", (payment_id, tid)).fetchone()
+            return {"success": True, "message": "Payment was already confirmed.", "status": "paid", "subscription_id": existing["id"] if existing else None}
+        settled = settle_customer_payment(conn, dict(payment), "development", "DEMO-CONFIRM")
+        audit(conn, user, "development_payment_confirmed", "payment", payment_id, {"subscription_id": settled.get("subscription_id")})
+    return {"success": True, "status": "paid", "subscription_id": settled.get("subscription_id"), "message": "DEVELOPMENT SIMULATION ONLY: service record activated in the RIS database. No real money was collected and no router was changed."}
 
 
 # ---------------------------------------------------------------------------
@@ -2195,6 +2851,8 @@ def tenant_billing_demo_confirm(invoice_id: str, request: Request, user: dict = 
         invoice = conn.execute("SELECT * FROM platform_invoices WHERE id=? AND tenant_id=?", (invoice_id, tid)).fetchone()
         if not invoice:
             raise HTTPException(404, "Invoice not found.")
+        if invoice["status"] == "paid":
+            return {"success": True, "message": "Invoice was already paid."}
         platform_invoice_paid(conn, invoice_id, "development")
         conn.execute("INSERT INTO platform_payments(id,invoice_id,provider,reference,amount,currency,status,created_at,paid_at) VALUES(?,?,?,?,?,?,'paid',?,?)",
                      (new_id("SPAY"), invoice_id, "development", "DEMO-" + uuid.uuid4().hex[:14], invoice["amount"], invoice["currency"], now_iso(), now_iso()))
@@ -2310,7 +2968,10 @@ def tenant_integration_test(provider: str, request: Request, user: dict = Depend
             token, base = mtn_access_token(secrets_data, config)
             return {"success": bool(token), "provider": provider, "status": "authenticated", "environment": config.get("environment"), "message": "MTN MoMo Collection API authentication succeeded."}
         if provider == "airtel_money":
-            raise HTTPException(501, "Airtel Money Uganda API adapter is not enabled yet. Credentials are stored encrypted only.")
+            token, base = airtel_access_token(secrets_data, config)
+            return {"success": bool(token), "provider": provider, "status": "authenticated", "environment": config.get("environment"), "message": "Airtel Money Uganda API authentication succeeded."}
+        if provider == "sms_forwarder":
+            return {"success": bool(secrets_data.get("webhook_token")), "provider": provider, "status": "configured", "message": "SMS forwarder webhook token is saved and ready."}
         raise HTTPException(400, "Unsupported provider.")
     except HTTPException:
         raise
@@ -2399,13 +3060,179 @@ def verify_mtn_payment(secrets_data: dict, config: dict, attempt: dict, payment:
     return {"status": "successful", "data": data}
 
 
+def airtel_access_token(secrets_data: dict, config: dict) -> tuple[str, str]:
+    base = "https://openapiuat.airtel.africa" if config.get("environment") == "sandbox" else "https://openapi.airtel.africa"
+    response = requests.post(
+        f"{base}/auth/oauth2/token",
+        json={"client_id": secrets_data["client_id"], "client_secret": secrets_data["client_secret"], "grant_type": "client_credentials"},
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        timeout=25,
+    )
+    response.raise_for_status()
+    token = response.json().get("access_token")
+    if not token:
+        raise HTTPException(502, "Airtel Money did not return an access token.")
+    return token, base
+
+
+def verify_airtel_payment(secrets_data: dict, config: dict, attempt: dict, payment: dict) -> dict:
+    token, base = airtel_access_token(secrets_data, config)
+    country = str(config.get("country_code", "UG")).upper()
+    currency = str(config.get("currency", "UGX")).upper()
+    response = requests.get(
+        f"{base}/standard/v1/payments/{attempt['provider_reference']}",
+        headers={"Authorization": f"Bearer {token}", "X-Country": country, "X-Currency": currency, "Accept": "application/json"},
+        timeout=25,
+    )
+    response.raise_for_status()
+    body = response.json()
+    tx = (body.get("data") or {}).get("transaction") or {}
+    status = str(tx.get("status", "TIP")).upper()
+    if status != "TS":
+        return {"status": "failed" if status in ("TF", "TA") else "pending", "data": body}
+    if tx.get("amount") is not None:
+        try:
+            actual_amt = Decimal(str(tx["amount"]))
+        except InvalidOperation:
+            raise HTTPException(400, "Airtel Money payment amount is invalid.")
+        if actual_amt != Decimal(str(payment["amount_minor"])):
+            raise HTTPException(400, "Airtel Money payment amount does not match this RIS invoice.")
+    if tx.get("currency") and str(tx["currency"]).upper() != str(payment["currency"]).upper():
+        raise HTTPException(400, "Airtel Money payment currency does not match this RIS invoice.")
+    return {"status": "successful", "data": body}
+
+
+def enqueue_webhook_job(conn, tenant_id: str, provider: str, payload: dict, error_text: str) -> str:
+    jid = new_id("WHJ")
+    stamp = now_iso()
+    next_retry = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat()
+    conn.execute(
+        "INSERT INTO webhook_jobs(id,tenant_id,provider,payload_json,attempts,next_retry_at,last_error,status,created_at,updated_at) VALUES(?,?,?,?,1,?,?,'queued',?,?)",
+        (jid, tenant_id, provider, json.dumps(payload), next_retry, error_text[:240], stamp, stamp),
+    )
+    return jid
+
+
+def parse_uganda_momo_sms(sender: str, message: str) -> dict:
+    upper_sender = sender.upper()
+    method = "airtel_money" if "AIRTEL" in upper_sender else "mtn_momo"
+    amount = 0
+    m = re.search(r"(?:UGX|UGX\.?)\s*([0-9,]+(?:\.[0-9]+)?)", message, re.IGNORECASE)
+    if m:
+        try:
+            amount = int(round(Decimal(m.group(1).replace(",", ""))))
+        except InvalidOperation:
+            amount = 0
+    phone = ""
+    pm = re.search(r"(?:from|by)\s*(\+?256\d{9}|07\d{8}|7\d{8})", message, re.IGNORECASE)
+    if pm:
+        phone = normalize_phone(pm.group(1))
+    ref = ""
+    rm = re.search(r"(?:TID|TxID|Transaction\s*ID|Financial\s*Transaction\s*Id|Ref|ID)[:\s#-]*([A-Z0-9-]{5,})", message, re.IGNORECASE)
+    if rm:
+        ref = rm.group(1).upper()
+    pay_ref = ""
+    pr = re.search(r"(RIS-[A-F0-9]{10,}|PAY-[A-F0-9]{8,}|INV-[A-F0-9]{8,})", message, re.IGNORECASE)
+    if pr:
+        pay_ref = pr.group(1).upper()
+    return {"method": method, "amount_minor": amount, "payer_phone": phone, "tx_id": ref, "payment_ref": pay_ref}
+
+
+def _initiate_provider_attempt(tid: str, payment: dict, provider: str, secrets_data: dict, config: dict, base_url: str, user: dict | None = None) -> dict:
+    attempt_id = new_id("ATT")
+    provider_ref = payment["reference"] if provider == "flutterwave" else str(uuid.uuid4())
+    transaction_id = None if provider == "flutterwave" else provider_ref
+    try:
+        with db_conn() as conn:
+            conn.execute(
+                "INSERT INTO payment_attempts(id,tenant_id,payment_id,provider,provider_reference,provider_transaction_id,status,checkout_url,response_json,created_at,updated_at) VALUES(?,?,?,?,?,?,'creating',NULL,'{}',?,?)",
+                (attempt_id, tid, payment["id"], provider, provider_ref, transaction_id, now_iso(), now_iso()),
+            )
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "A payment request is already being created for this payment. Refresh its status before retrying.")
+    try:
+        if provider == "flutterwave":
+            tx_ref = payment["reference"]
+            body = {
+                "tx_ref": tx_ref, "amount": payment["amount_minor"], "currency": payment["currency"],
+                "redirect_url": f"{base_url}/payments/return",
+                "customer": {"email": payment.get("customer_email") or "customer@ris.local", "name": payment["customer_name"], "phonenumber": payment["customer_phone"]},
+                "meta": {"ris_payment_id": payment["id"], "ris_tenant_id": tid, "tenant_slug": payment["tenant_slug"]},
+                "customizations": {"title": payment["tenant_name"], "description": "Internet package payment", "logo": base_url + "/assets/ris-logo.png"},
+            }
+            response = requests.post("https://api.flutterwave.com/v3/payments", json=body, headers={"Authorization": f"Bearer {secrets_data['secret_key']}", "Content-Type": "application/json"}, timeout=25)
+            response.raise_for_status()
+            checkout_url = response.json().get("data", {}).get("link")
+            if not checkout_url:
+                raise HTTPException(502, "Flutterwave did not return a checkout link.")
+            provider_ref = tx_ref
+            message = "Secure Flutterwave checkout created. The payment is not active until RIS verifies the provider transaction."
+        elif provider == "mtn_momo":
+            token, mtn_base = mtn_access_token(secrets_data, config)
+            callback_url = f"{base_url}/api/webhooks/mtn/{payment['tenant_slug']}?reference_id={provider_ref}"
+            body = {
+                "amount": str(payment["amount_minor"]), "currency": payment["currency"], "externalId": payment["reference"],
+                "payer": {"partyIdType": "MSISDN", "partyId": (payment.get("customer_phone") or "").lstrip("+")},
+                "payerMessage": "RIS internet package", "payeeNote": payment["tenant_name"],
+            }
+            response = requests.post(
+                f"{mtn_base}/collection/v1_0/requesttopay", json=body,
+                headers={"Authorization": f"Bearer {token}", "X-Reference-Id": provider_ref, "X-Target-Environment": config.get("target_environment", "mtnuganda"), "Ocp-Apim-Subscription-Key": secrets_data["subscription_key"], "X-Callback-Url": callback_url, "Content-Type": "application/json"},
+                timeout=25,
+            )
+            if response.status_code not in (200, 202):
+                response.raise_for_status()
+            checkout_url = None
+            message = "MTN MoMo payment prompt requested. Approve it on your phone; RIS will verify status with MTN before activation."
+        else:
+            token, airtel_base = airtel_access_token(secrets_data, config)
+            country = str(config.get("country_code", "UG")).upper()
+            currency = str(config.get("currency", payment["currency"] or "UGX")).upper()
+            msisdn = re.sub(r"\D", "", str(payment.get("customer_phone") or ""))
+            if msisdn.startswith("256"):
+                msisdn = msisdn[3:]
+            elif msisdn.startswith("0"):
+                msisdn = msisdn[1:]
+            body = {
+                "reference": payment["reference"],
+                "subscriber": {"country": country, "currency": currency, "msisdn": msisdn},
+                "transaction": {"amount": payment["amount_minor"], "country": country, "currency": currency, "id": provider_ref},
+            }
+            response = requests.post(
+                f"{airtel_base}/merchant/v1/payments/", json=body,
+                headers={"Authorization": f"Bearer {token}", "X-Country": country, "X-Currency": currency, "Content-Type": "application/json"},
+                timeout=25,
+            )
+            response.raise_for_status()
+            checkout_url = None
+            message = "Airtel Money payment prompt requested. Approve it on your phone; RIS will verify status with Airtel before activation."
+        with db_conn() as conn:
+            conn.execute("UPDATE payment_attempts SET status='pending',checkout_url=?,response_json=?,updated_at=? WHERE id=? AND tenant_id=?", (checkout_url, json.dumps({"http_status": response.status_code}), now_iso(), attempt_id, tid))
+            conn.execute("UPDATE payments SET provider=? WHERE id=? AND tenant_id=?", (provider, payment["id"], tid))
+            audit(conn, user, "payment_checkout_created", "payment", payment["id"], {"provider": provider})
+        return {"success": True, "provider": provider, "checkout_url": checkout_url, "provider_reference": provider_ref, "message": message}
+    except HTTPException:
+        with db_conn() as conn:
+            conn.execute("UPDATE payment_attempts SET status='failed',updated_at=? WHERE id=? AND tenant_id=? AND status='creating'", (now_iso(), attempt_id, tid))
+        raise
+    except requests.RequestException as exc:
+        with db_conn() as conn:
+            conn.execute("UPDATE payment_attempts SET status='failed',response_json=?,updated_at=? WHERE id=? AND tenant_id=? AND status='creating'", (json.dumps({"error": type(exc).__name__}), now_iso(), attempt_id, tid))
+        logger.warning("Payment provider checkout failed (%s): %s", provider, exc)
+        raise HTTPException(502, f"{provider} could not create a payment request. Check credentials and provider environment.")
+    except Exception:
+        with db_conn() as conn:
+            conn.execute("UPDATE payment_attempts SET status='failed',updated_at=? WHERE id=? AND tenant_id=? AND status='creating'", (now_iso(), attempt_id, tid))
+        raise
+
+
 @app.post("/api/payments/{payment_id}/checkout")
 def payment_checkout(payment_id: str, request: Request, data: dict, user: dict = Depends(current_user)):
     csrf_check(request)
     tid = tenant_user(user)
     provider = str(data.get("provider", "")).lower()
-    if provider not in ("flutterwave", "mtn_momo"):
-        raise HTTPException(400, "Choose a configured Flutterwave or MTN MoMo integration.")
+    if provider not in ("flutterwave", "mtn_momo", "airtel_money"):
+        raise HTTPException(400, "Choose a configured Flutterwave, MTN MoMo or Airtel Money integration.")
     with db_conn() as conn:
         payment = conn.execute("SELECT p.*,c.name customer_name,c.email customer_email,c.phone customer_phone,t.slug tenant_slug,t.name tenant_name FROM payments p JOIN customers c ON c.id=p.customer_id AND c.tenant_id=p.tenant_id JOIN tenants t ON t.id=p.tenant_id WHERE p.id=? AND p.tenant_id=?", (payment_id, tid)).fetchone()
         if not payment:
@@ -2426,72 +3253,96 @@ def payment_checkout(payment_id: str, request: Request, data: dict, user: dict =
                 "message": "An existing payment request is still open. Continue with that checkout or verify its status; RIS did not create a second charge."}
     if not integration:
         raise HTTPException(400, f"{provider} is not configured for this ISP.")
-    secrets_data, config = integration
-    base_url = public_base_url(request)
-    attempt_id = new_id("ATT")
-    provider_ref = payment["reference"] if provider == "flutterwave" else str(uuid.uuid4())
-    transaction_id = None if provider == "flutterwave" else provider_ref
-    # Reserve one open attempt atomically before contacting a gateway. A unique
-    # partial index prevents duplicate clicks/races from creating a second charge.
-    try:
-        with db_conn() as conn:
-            conn.execute("INSERT INTO payment_attempts(id,tenant_id,payment_id,provider,provider_reference,provider_transaction_id,status,checkout_url,response_json,created_at,updated_at) VALUES(?,?,?,?,?,?,'creating',NULL,'{}',?,?)",
-                         (attempt_id, tid, payment_id, provider, provider_ref, transaction_id, now_iso(), now_iso()))
-    except sqlite3.IntegrityError:
-        raise HTTPException(409, "A payment request is already being created for this payment. Refresh its status before retrying.")
-    try:
-        if provider == "flutterwave":
-            tx_ref = payment["reference"]
-            body = {"tx_ref": tx_ref, "amount": payment["amount_minor"], "currency": payment["currency"],
-                    "redirect_url": f"{base_url}/payments/return", "customer": {"email": payment["customer_email"],
-                    "name": payment["customer_name"], "phonenumber": payment["customer_phone"]},
-                    "meta": {"ris_payment_id": payment_id, "ris_tenant_id": tid, "tenant_slug": payment["tenant_slug"]},
-                    "customizations": {"title": payment["tenant_name"], "description": "Internet package payment", "logo": base_url + "/assets/ris-logo.png"}}
-            response = requests.post("https://api.flutterwave.com/v3/payments", json=body,
-                                     headers={"Authorization": f"Bearer {secrets_data['secret_key']}", "Content-Type": "application/json"}, timeout=25)
-            response.raise_for_status()
-            checkout_url = response.json().get("data", {}).get("link")
-            if not checkout_url:
-                raise HTTPException(502, "Flutterwave did not return a checkout link.")
-            provider_ref = tx_ref
-            transaction_id = None
-            message = "Secure Flutterwave checkout created. The payment is not active until RIS verifies the provider transaction."
-        else:
-            token, mtn_base = mtn_access_token(secrets_data, config)
-            provider_ref = str(uuid.uuid4())
-            callback_url = f"{base_url}/api/webhooks/mtn/{payment['tenant_slug']}?reference_id={provider_ref}"
-            body = {"amount": str(payment["amount_minor"]), "currency": payment["currency"], "externalId": payment["reference"],
-                    "payer": {"partyIdType": "MSISDN", "partyId": payment["customer_phone"].lstrip("+")},
-                    "payerMessage": "RIS internet package", "payeeNote": payment["tenant_name"]}
-            response = requests.post(f"{mtn_base}/collection/v1_0/requesttopay", json=body,
-                headers={"Authorization": f"Bearer {token}", "X-Reference-Id": provider_ref,
-                         "X-Target-Environment": config.get("target_environment", "mtnuganda"),
-                         "Ocp-Apim-Subscription-Key": secrets_data["subscription_key"],
-                         "X-Callback-Url": callback_url, "Content-Type": "application/json"}, timeout=25)
-            if response.status_code not in (200, 202):
-                response.raise_for_status()
-            checkout_url = None
-            transaction_id = provider_ref
-            message = "MTN MoMo payment prompt requested. Approve it on your phone; RIS will verify status with MTN before activation."
-        with db_conn() as conn:
-            conn.execute("UPDATE payment_attempts SET status='pending',checkout_url=?,response_json=?,updated_at=? WHERE id=? AND tenant_id=?",
-                         (checkout_url, json.dumps({"http_status": response.status_code}), now_iso(), attempt_id, tid))
-            conn.execute("UPDATE payments SET provider=? WHERE id=? AND tenant_id=?", (provider, payment_id, tid))
-            audit(conn, user, "payment_checkout_created", "payment", payment_id, {"provider": provider})
-        return {"success": True, "provider": provider, "checkout_url": checkout_url, "provider_reference": provider_ref, "message": message}
-    except HTTPException:
-        with db_conn() as conn:
-            conn.execute("UPDATE payment_attempts SET status='failed',updated_at=? WHERE id=? AND tenant_id=? AND status='creating'", (now_iso(), attempt_id, tid))
-        raise
-    except requests.RequestException as exc:
-        with db_conn() as conn:
-            conn.execute("UPDATE payment_attempts SET status='failed',response_json=?,updated_at=? WHERE id=? AND tenant_id=? AND status='creating'", (json.dumps({"error": type(exc).__name__}), now_iso(), attempt_id, tid))
-        logger.warning("Payment provider checkout failed (%s): %s", provider, exc)
-        raise HTTPException(502, f"{provider} could not create a payment request. Check credentials and provider environment.")
-    except Exception:
-        with db_conn() as conn:
-            conn.execute("UPDATE payment_attempts SET status='failed',updated_at=? WHERE id=? AND tenant_id=? AND status='creating'", (now_iso(), attempt_id, tid))
-        raise
+    return _initiate_provider_attempt(tid, dict(payment), provider, integration[0], integration[1], public_base_url(request), user)
+
+
+@app.post("/api/public/portal/{tenant_slug}/checkout")
+def public_portal_live_checkout(tenant_slug: str, request: Request, data: dict):
+    """Live public captive-portal checkout using tenant's configured payment provider."""
+    csrf_check(request)
+    enforce_rate_limit(f"portal_live_buy:{client_ip(request)}:{tenant_slug}", 15, 300, "Too many portal checkout attempts. Please wait a few minutes.")
+    name = str(data.get("name", "")).strip()[:120]
+    phone = normalize_phone(data.get("phone", ""))
+    email = normalize_email(data.get("email", ""))
+    package_id = str(data.get("package_id", ""))
+    provider = str(data.get("provider", "")).lower()
+    if provider not in ("flutterwave", "mtn_momo", "airtel_money"):
+        raise HTTPException(400, "Choose flutterwave, mtn_momo, or airtel_money.")
+    if len(name) < 2:
+        raise HTTPException(400, "Enter your name to purchase an internet package.")
+    if provider in ("mtn_momo", "airtel_money") and not re.fullmatch(r"\+\d{10,15}", phone):
+        raise HTTPException(400, "Enter a valid mobile money phone number (e.g. +2567XXXXXXXX).")
+    with db_conn() as conn:
+        tenant = conn.execute("SELECT id,name,slug FROM tenants WHERE slug=? AND status IN ('trial','active')", (tenant_slug,)).fetchone()
+        if not tenant:
+            raise HTTPException(404, "ISP portal not found.")
+        package = conn.execute("SELECT * FROM packages WHERE id=? AND tenant_id=? AND active=1 AND service_type='hotspot'", (package_id, tenant["id"])).fetchone()
+        if not package:
+            raise HTTPException(404, "This internet package is unavailable.")
+        integration = get_tenant_integration(conn, tenant["id"], provider)
+        if not integration:
+            raise HTTPException(400, f"{provider} is not configured for this ISP.")
+        stamp = now_iso()
+        customer_id = find_or_create_portal_customer(conn, tenant["id"], name, phone, "hotspot", package["id"], stamp)
+        invoice_id, payment_id = new_id("INV"), new_id("PAY")
+        reference = "RIS-" + uuid.uuid4().hex[:14].upper()
+        conn.execute("INSERT INTO invoices(id,tenant_id,customer_id,package_id,amount_minor,currency,status,created_at) VALUES(?,?,?,?,?,?,'unpaid',?)", (invoice_id, tenant["id"], customer_id, package["id"], package["price_minor"], package["currency"], stamp))
+        conn.execute("INSERT INTO payments(id,tenant_id,customer_id,invoice_id,amount_minor,currency,provider,reference,status,created_at) VALUES(?,?,?,?,?,?,?,?,'pending',?)", (payment_id, tenant["id"], customer_id, invoice_id, package["price_minor"], package["currency"], provider, reference, stamp))
+        status_token = secrets.token_urlsafe(32)
+        conn.execute("INSERT INTO portal_demo_orders(payment_id,tenant_id,token_hash,expires_at,created_at) VALUES(?,?,?,?,?)", (payment_id, tenant["id"], hashlib.sha256(status_token.encode()).hexdigest(), (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(), stamp))
+        payment_dict = {
+            "id": payment_id, "reference": reference, "amount_minor": package["price_minor"], "currency": package["currency"],
+            "customer_name": name, "customer_email": email or "hotspot@ris.local", "customer_phone": phone,
+            "tenant_slug": tenant["slug"], "tenant_name": tenant["name"],
+        }
+    initiated = _initiate_provider_attempt(tenant["id"], payment_dict, provider, integration[0], integration[1], public_base_url(request))
+    return {"success": True, "payment_id": payment_id, "status_token": status_token, "reference": reference, **initiated}
+
+
+@app.post("/api/public/portal/{tenant_slug}/payments/{payment_id}/verify")
+def public_portal_verify_payment(tenant_slug: str, payment_id: str, request: Request, data: dict):
+    csrf_check(request)
+    token = str(data.get("status_token", ""))
+    if len(token) < 32:
+        raise HTTPException(400, "Invalid payment status token.")
+    with db_conn() as conn:
+        order = conn.execute(
+            "SELECT p.*,o.token_hash,t.slug FROM payments p JOIN portal_demo_orders o ON o.payment_id=p.id JOIN tenants t ON t.id=p.tenant_id WHERE p.id=? AND t.slug=?",
+            (payment_id, tenant_slug),
+        ).fetchone()
+        if not order or not hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), order["token_hash"]):
+            raise HTTPException(404, "Payment order not found or token invalid.")
+        tid = order["tenant_id"]
+        attempt = conn.execute("SELECT * FROM payment_attempts WHERE payment_id=? AND tenant_id=? ORDER BY created_at DESC LIMIT 1", (payment_id, tid)).fetchone()
+        integration = get_tenant_integration(conn, tid, attempt["provider"]) if attempt else None
+    if not attempt or not integration:
+        raise HTTPException(404, "No provider payment attempt exists.")
+    if attempt["provider"] == "flutterwave":
+        transaction_id = str(data.get("transaction_id", "")).strip()
+        if not transaction_id:
+            raise HTTPException(400, "Flutterwave transaction_id is required.")
+        verified = verify_flutterwave_transaction(integration[0]["secret_key"], transaction_id, dict(order))
+        tx_id = str(verified.get("id", transaction_id))
+    elif attempt["provider"] == "mtn_momo":
+        res = verify_mtn_payment(integration[0], integration[1], dict(attempt), dict(order))
+        if res["status"] != "successful":
+            return {"success": True, "status": res["status"], "message": "MTN has not completed this payment yet."}
+        tx_id = attempt["provider_reference"]
+    elif attempt["provider"] == "airtel_money":
+        res = verify_airtel_payment(integration[0], integration[1], dict(attempt), dict(order))
+        if res["status"] != "successful":
+            return {"success": True, "status": res["status"], "message": "Airtel Money has not completed this payment yet."}
+        tx_id = attempt["provider_reference"]
+    else:
+        raise HTTPException(400, "Unsupported provider.")
+    with db_conn() as conn:
+        settled = settle_customer_payment(conn, dict(order), attempt["provider"], tx_id)
+        acct = conn.execute("SELECT username,password_encrypted,provision_status FROM network_accounts WHERE customer_id=? AND tenant_id=? ORDER BY updated_at DESC LIMIT 1", (order["customer_id"], tid)).fetchone()
+        sub = conn.execute("SELECT expires_at FROM subscriptions WHERE id=? AND tenant_id=?", (settled.get("subscription_id"), tid)).fetchone() if settled.get("subscription_id") else None
+        creds = None
+        if acct:
+            creds = {"username": acct["username"], "password": decrypt_json(acct["password_encrypted"])["password"], "provision_status": acct["provision_status"]}
+    return {"success": True, "status": "paid", "subscription_id": settled.get("subscription_id"), "expires_at": sub["expires_at"] if sub else None, "network_credentials": creds}
 
 
 @app.post("/api/payments/{payment_id}/verify")
@@ -2524,6 +3375,13 @@ def verify_payment(payment_id: str, request: Request, data: dict | None = None, 
             return {"success": True, "status": result["status"], "message": "MTN has not completed this payment yet. Check again shortly."}
         with db_conn() as conn:
             settled = settle_customer_payment(conn, dict(payment), "mtn_momo", attempt["provider_reference"])
+        result = {**settled, "status": "paid"}
+    elif attempt["provider"] == "airtel_money":
+        result = verify_airtel_payment(integration[0], integration[1], dict(attempt), dict(payment))
+        if result["status"] != "successful":
+            return {"success": True, "status": result["status"], "message": "Airtel Money has not completed this payment yet. Check again shortly."}
+        with db_conn() as conn:
+            settled = settle_customer_payment(conn, dict(payment), "airtel_money", attempt["provider_reference"])
         result = {**settled, "status": "paid"}
     else:
         raise HTTPException(400, "This provider does not have a live verifier configured.")
@@ -2587,11 +3445,318 @@ async def mtn_webhook(tenant_slug: str, request: Request, reference_id: str = ""
         integration = get_tenant_integration(conn, tenant["id"], "mtn_momo") if tenant else None
     if not payment or not integration:
         return {"success": True, "ignored": True}
-    verified = verify_mtn_payment(integration[0], integration[1], dict(attempt), dict(payment))
+    try:
+        verified = verify_mtn_payment(integration[0], integration[1], dict(attempt), dict(payment))
+    except requests.RequestException as exc:
+        with db_conn() as conn:
+            enqueue_webhook_job(conn, tenant["id"], "mtn_momo", {"reference_id": reference_id}, str(exc))
+        return {"success": True, "queued": True}
     if verified["status"] == "successful":
         with db_conn() as conn:
             settle_customer_payment(conn, dict(payment), "mtn_momo", reference_id)
     return {"success": True, "provider_status": verified["status"]}
+
+
+@app.post("/api/webhooks/airtel/{tenant_slug}")
+async def airtel_webhook(tenant_slug: str, request: Request):
+    body = await safe_json_body(request)
+    tx = body.get("transaction") or (body.get("data") or {}).get("transaction") or {}
+    reference_id = str(tx.get("id") or body.get("reference_id") or "")
+    with db_conn() as conn:
+        tenant = conn.execute("SELECT id FROM tenants WHERE slug=?", (slugify(tenant_slug),)).fetchone()
+        attempt = conn.execute("SELECT * FROM payment_attempts WHERE tenant_id=? AND provider='airtel_money' AND provider_reference=?", (tenant["id"], reference_id)).fetchone() if tenant and reference_id else None
+        payment = conn.execute("SELECT * FROM payments WHERE id=? AND tenant_id=?", (attempt["payment_id"], tenant["id"])).fetchone() if attempt else None
+        integration = get_tenant_integration(conn, tenant["id"], "airtel_money") if tenant else None
+    if not payment or not integration:
+        return {"success": True, "ignored": True}
+    try:
+        verified = verify_airtel_payment(integration[0], integration[1], dict(attempt), dict(payment))
+    except requests.RequestException as exc:
+        with db_conn() as conn:
+            enqueue_webhook_job(conn, tenant["id"], "airtel_money", {"reference_id": reference_id}, str(exc))
+        return {"success": True, "queued": True}
+    if verified["status"] == "successful":
+        with db_conn() as conn:
+            settle_customer_payment(conn, dict(payment), "airtel_money", reference_id)
+    return {"success": True, "provider_status": verified["status"]}
+
+
+@app.post("/api/webhooks/sms/{tenant_slug}")
+async def sms_forwarder_webhook(tenant_slug: str, request: Request):
+    """Android SMS Forwarder webhook for Ugandan MTN MoMo & Airtel Money SMS messages."""
+    enforce_rate_limit(f"sms_wh:{client_ip(request)}:{tenant_slug}", 60, 60, "Too many SMS webhook requests.")
+    body = await safe_json_body(request)
+    sender = str(body.get("sender", "")).strip()[:64]
+    message = str(body.get("message", "")).strip()[:1000]
+    auth_header = request.headers.get("authorization", "")
+    supplied_token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else str(request.query_params.get("api_token", "")).strip()
+    with db_conn() as conn:
+        tenant = conn.execute("SELECT id FROM tenants WHERE slug=?", (slugify(tenant_slug),)).fetchone()
+        integration = get_tenant_integration(conn, tenant["id"], "sms_forwarder") if tenant else None
+    if not integration or not supplied_token or not hmac.compare_digest(supplied_token, integration[0]["webhook_token"]):
+        raise HTTPException(401, "Invalid SMS forwarder webhook token.")
+    if not message:
+        raise HTTPException(400, "SMS message body is required.")
+    parsed = parse_uganda_momo_sms(sender, message)
+    if parsed["amount_minor"] <= 0:
+        return {"success": True, "ignored": True, "reason": "No UGX amount found in message."}
+    tid = tenant["id"]
+    with db_conn() as conn:
+        payment = None
+        if parsed["payment_ref"]:
+            payment = conn.execute("SELECT * FROM payments WHERE tenant_id=? AND (reference=? OR id=? OR invoice_id=?) AND status='pending' ORDER BY created_at DESC LIMIT 1", (tid, parsed["payment_ref"], parsed["payment_ref"], parsed["payment_ref"])).fetchone()
+        if not payment and parsed["payer_phone"]:
+            payment = conn.execute(
+                "SELECT p.* FROM payments p JOIN customers c ON c.id=p.customer_id AND c.tenant_id=p.tenant_id "
+                "WHERE p.tenant_id=? AND c.phone=? AND p.amount_minor=? AND p.status='pending' ORDER BY p.created_at DESC LIMIT 1",
+                (tid, parsed["payer_phone"], parsed["amount_minor"]),
+            ).fetchone()
+        if not payment:
+            return {"success": True, "matched": False, "parsed": parsed}
+        if Decimal(str(parsed["amount_minor"])) != Decimal(str(payment["amount_minor"])):
+            return {"success": True, "matched": False, "reason": "Amount mismatch", "parsed": parsed}
+        settled = settle_customer_payment(conn, dict(payment), parsed["method"], parsed["tx_id"] or f"SMS-{uuid.uuid4().hex[:8].upper()}")
+        audit(conn, None, "sms_payment_matched", "payment", payment["id"], {"sender": sender, "tx_id": parsed["tx_id"]})
+    return {"success": True, "matched": True, "payment_id": payment["id"], "method": parsed["method"], **settled}
+
+
+# ---------------------------------------------------------------------------
+# Expenses & Profit/Loss, Support Tickets, Team/Staff & Usage Accounting
+# ---------------------------------------------------------------------------
+@app.get("/api/expenses")
+def list_expenses(user: dict = Depends(need_roles("owner", "admin", "finance"))):
+    tid = tenant_user(user)
+    with db_conn() as conn:
+        rows = conn.execute("SELECT * FROM expenses WHERE tenant_id=? ORDER BY incurred_on DESC, created_at DESC LIMIT 500", (tid,)).fetchall()
+        total_expenses = int(conn.execute("SELECT COALESCE(SUM(amount_minor),0) n FROM expenses WHERE tenant_id=?", (tid,)).fetchone()["n"])
+        total_revenue = int(conn.execute("SELECT COALESCE(SUM(amount_minor),0) n FROM payments WHERE tenant_id=? AND status='paid'", (tid,)).fetchone()["n"])
+    return {
+        "success": True,
+        "items": [dict(r) for r in rows],
+        "summary": {
+            "collected_revenue_minor": total_revenue,
+            "total_expenses_minor": total_expenses,
+            "net_profit_minor": total_revenue - total_expenses,
+        },
+    }
+
+
+@app.post("/api/expenses")
+def add_expense(request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin", "finance"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    title = str(data.get("title", "")).strip()[:160]
+    category = str(data.get("category", "Operations")).strip()[:80] or "Operations"
+    amount = parse_int_amount(data.get("amount_minor", data.get("amount", 0)), "amount", 1, 100_000_000)
+    incurred_on = str(data.get("incurred_on") or datetime.now(timezone.utc).date().isoformat()).strip()[:10]
+    notes = str(data.get("notes", "")).strip()[:500]
+    if len(title) < 2:
+        raise HTTPException(400, "Expense title is required.")
+    eid = new_id("EXP")
+    with db_conn() as conn:
+        conn.execute(
+            "INSERT INTO expenses(id,tenant_id,title,category,amount_minor,currency,incurred_on,notes,recorded_by,created_at) VALUES(?,?,?,?,?,'UGX',?,?,?,?)",
+            (eid, tid, title, category, amount, incurred_on, notes, user["id"], now_iso()),
+        )
+        audit(conn, user, "expense_recorded", "expense", eid, {"amount_minor": amount, "category": category})
+    return {"success": True, "id": eid}
+
+
+@app.delete("/api/expenses/{expense_id}")
+def delete_expense(expense_id: str, request: Request, user: dict = Depends(need_roles("owner", "admin", "finance"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    with db_conn() as conn:
+        cur = conn.execute("DELETE FROM expenses WHERE id=? AND tenant_id=?", (expense_id, tid))
+        if not cur.rowcount:
+            raise HTTPException(404, "Expense not found.")
+        audit(conn, user, "expense_deleted", "expense", expense_id)
+    return {"success": True}
+
+
+@app.get("/api/tickets")
+def list_tickets(user: dict = Depends(need_roles("owner", "admin", "support", "network_admin", "customer"))):
+    tid = tenant_user(user)
+    with db_conn() as conn:
+        if user["role"] == "customer":
+            customer = conn.execute("SELECT id FROM customers WHERE user_id=? AND tenant_id=?", (user["id"], tid)).fetchone()
+            if not customer:
+                return {"success": True, "items": []}
+            rows = conn.execute("SELECT t.*, c.name customer_name FROM support_tickets t LEFT JOIN customers c ON c.id=t.customer_id WHERE t.tenant_id=? AND t.customer_id=? ORDER BY t.created_at DESC LIMIT 200", (tid, customer["id"])).fetchall()
+        else:
+            rows = conn.execute("SELECT t.*, c.name customer_name FROM support_tickets t LEFT JOIN customers c ON c.id=t.customer_id WHERE t.tenant_id=? ORDER BY t.created_at DESC LIMIT 200", (tid,)).fetchall()
+    return {"success": True, "items": [dict(r) for r in rows]}
+
+
+@app.post("/api/tickets")
+def create_ticket(request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin", "support", "customer"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    subject = str(data.get("subject", "")).strip()[:160]
+    message = str(data.get("message", "")).strip()[:2000]
+    priority = str(data.get("priority", "normal")).strip().lower()
+    if priority not in ("low", "normal", "high"):
+        priority = "normal"
+    if len(subject) < 3 or len(message) < 3:
+        raise HTTPException(400, "Enter a ticket subject and message.")
+    ticket_id = new_id("TKT")
+    stamp = now_iso()
+    with db_conn() as conn:
+        if user["role"] == "customer":
+            cust = conn.execute("SELECT id FROM customers WHERE user_id=? AND tenant_id=?", (user["id"], tid)).fetchone()
+            customer_id = cust["id"] if cust else None
+        else:
+            customer_id = str(data.get("customer_id") or "").strip() or None
+            if customer_id and not conn.execute("SELECT 1 FROM customers WHERE id=? AND tenant_id=?", (customer_id, tid)).fetchone():
+                raise HTTPException(404, "Customer not found in this workspace.")
+        conn.execute(
+            "INSERT INTO support_tickets(id,tenant_id,customer_id,created_by_user_id,subject,message,priority,status,reply,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'open','',?,?)",
+            (ticket_id, tid, customer_id, user["id"], subject, message, priority, stamp, stamp),
+        )
+        audit(conn, user, "ticket_created", "support_ticket", ticket_id, {"priority": priority})
+    return {"success": True, "id": ticket_id}
+
+
+@app.patch("/api/tickets/{ticket_id}")
+def update_ticket(ticket_id: str, request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin", "support", "network_admin"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    status = str(data.get("status", "in_progress")).strip().lower()
+    if status not in ("open", "in_progress", "resolved", "closed"):
+        raise HTTPException(400, "Invalid ticket status.")
+    reply = str(data.get("reply", "")).strip()[:2000]
+    stamp = now_iso()
+    with db_conn() as conn:
+        existing = conn.execute("SELECT reply FROM support_tickets WHERE id=? AND tenant_id=?", (ticket_id, tid)).fetchone()
+        if not existing:
+            raise HTTPException(404, "Support ticket not found.")
+        final_reply = reply if reply else existing["reply"]
+        conn.execute(
+            "UPDATE support_tickets SET status=?,reply=?,replied_at=?,updated_at=? WHERE id=? AND tenant_id=?",
+            (status, final_reply, stamp if reply else None, stamp, ticket_id, tid),
+        )
+        audit(conn, user, "ticket_updated", "support_ticket", ticket_id, {"status": status})
+    return {"success": True, "status": status}
+
+
+@app.get("/api/staff")
+def list_staff(user: dict = Depends(need_roles("owner", "admin"))):
+    tid = tenant_user(user)
+    with db_conn() as conn:
+        rows = conn.execute(
+            "SELECT id,full_name,email,phone,role,status,created_at,last_login_at FROM users WHERE tenant_id=? AND role<>'customer' ORDER BY created_at DESC",
+            (tid,),
+        ).fetchall()
+    return {"success": True, "items": [dict(r) for r in rows]}
+
+
+@app.post("/api/staff")
+def create_staff(request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    full_name = str(data.get("full_name", "")).strip()[:120]
+    email = normalize_email(data.get("email"))
+    phone = normalize_phone(data.get("phone", ""))
+    password = str(data.get("password", ""))
+    role = str(data.get("role", "support")).strip().lower()
+    allowed_roles = ("admin", "finance", "network_admin", "support", "agent")
+    if role not in allowed_roles:
+        raise HTTPException(400, f"Role must be one of: {', '.join(allowed_roles)}.")
+    if user["role"] != "owner" and role == "admin":
+        raise HTTPException(403, "Only the workspace owner can create admin accounts.")
+    if len(full_name) < 2 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(password) < 12:
+        raise HTTPException(400, "Enter full name, valid email, and a password of at least 12 characters.")
+    uid = new_id("USR")
+    try:
+        with db_conn() as conn:
+            conn.execute(
+                "INSERT INTO users(id,tenant_id,full_name,email,phone,password_hash,role,status,created_at) VALUES(?,?,?,?,?,?,?,'active',?)",
+                (uid, tid, full_name, email, phone, hash_password(password), role, now_iso()),
+            )
+            audit(conn, user, "staff_created", "user", uid, {"role": role, "email": email})
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "A staff member with this email or phone already exists in this workspace.")
+    return {"success": True, "id": uid, "role": role}
+
+
+@app.patch("/api/staff/{staff_id}")
+def update_staff(staff_id: str, request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    with db_conn() as conn:
+        target = conn.execute("SELECT id,role,status FROM users WHERE id=? AND tenant_id=? AND role<>'customer'", (staff_id, tid)).fetchone()
+        if not target:
+            raise HTTPException(404, "Staff user not found.")
+        if target["role"] == "owner" and user["role"] != "owner":
+            raise HTTPException(403, "Admins cannot modify the workspace owner.")
+        role = str(data.get("role", target["role"])).strip().lower()
+        status = str(data.get("status", target["status"])).strip().lower()
+        if target["role"] == "owner":
+            role = "owner"
+        elif role not in ("admin", "finance", "network_admin", "support", "agent"):
+            raise HTTPException(400, "Invalid staff role.")
+        if user["role"] != "owner" and role == "admin":
+            raise HTTPException(403, "Only the workspace owner can promote users to admin.")
+        if status not in ("active", "suspended"):
+            raise HTTPException(400, "Status must be active or suspended.")
+        if target["role"] == "owner" and status == "suspended":
+            raise HTTPException(400, "Cannot suspend the workspace owner.")
+        conn.execute("UPDATE users SET role=?,status=? WHERE id=? AND tenant_id=?", (role, status, staff_id, tid))
+        if status == "suspended":
+            conn.execute("UPDATE auth_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL", (now_iso(), staff_id))
+        audit(conn, user, "staff_updated", "user", staff_id, {"role": role, "status": status})
+    return {"success": True, "role": role, "status": status}
+
+
+@app.get("/api/usage")
+def get_usage(user: dict = Depends(need_roles("owner", "admin", "network_admin", "support", "customer"))):
+    tid = tenant_user(user)
+    with db_conn() as conn:
+        if user["role"] == "customer":
+            cust = conn.execute("SELECT id FROM customers WHERE user_id=? AND tenant_id=?", (user["id"], tid)).fetchone()
+            if not cust:
+                return {"success": True, "summary": {"bytes_in": 0, "bytes_out": 0, "active_sessions": 0}, "items": []}
+            rows = conn.execute("SELECT * FROM usage_sessions WHERE tenant_id=? AND customer_id=? ORDER BY updated_at DESC LIMIT 100", (tid, cust["id"])).fetchall()
+        else:
+            rows = conn.execute("SELECT u.*, c.name customer_name FROM usage_sessions u LEFT JOIN customers c ON c.id=u.customer_id WHERE u.tenant_id=? ORDER BY u.updated_at DESC LIMIT 200", (tid,)).fetchall()
+    items = [dict(r) for r in rows]
+    return {
+        "success": True,
+        "summary": {
+            "bytes_in": sum(int(x.get("bytes_in") or 0) for x in items),
+            "bytes_out": sum(int(x.get("bytes_out") or 0) for x in items),
+            "active_sessions": sum(1 for x in items if x.get("active")),
+        },
+        "items": items,
+    }
+
+
+@app.post("/api/usage/sync")
+def sync_usage(request: Request, user: dict = Depends(need_roles("owner", "admin", "network_admin"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    ingested = 0
+    stamp = now_iso()
+    if DATABASE_URL and os.getenv("RIS_RADIUS_SQL_ENABLED", "false").lower() == "true":
+        with db_conn() as conn:
+            accounts = {r["username"]: r["customer_id"] for r in conn.execute("SELECT username,customer_id FROM network_accounts WHERE tenant_id=?", (tid,)).fetchall()}
+            if accounts:
+                placeholders = ",".join("?" for _ in accounts)
+                rad_rows = conn.execute(
+                    f"SELECT acctsessionid,username,acctinputoctets,acctoutputoctets,acctsessiontime,callingstationid,framedipaddress,acctstoptime FROM radacct WHERE username IN ({placeholders}) ORDER BY acctstarttime DESC LIMIT 500",
+                    tuple(accounts.keys()),
+                ).fetchall()
+                for row in rad_rows:
+                    uid = f"USG-RAD-{row['acctsessionid']}"[:64]
+                    conn.execute(
+                        "INSERT INTO usage_sessions(id,tenant_id,customer_id,username,service_type,session_id,bytes_in,bytes_out,uptime_seconds,caller_id,ip_address,active,updated_at) "
+                        "VALUES(?,?,?,?,'radius',?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(id) DO UPDATE SET bytes_in=excluded.bytes_in,bytes_out=excluded.bytes_out,uptime_seconds=excluded.uptime_seconds,active=excluded.active,updated_at=excluded.updated_at",
+                        (uid, tid, accounts.get(row["username"]), row["username"], row["acctsessionid"], int(row["acctinputoctets"] or 0), int(row["acctoutputoctets"] or 0), int(row["acctsessiontime"] or 0), str(row["callingstationid"] or ""), str(row["framedipaddress"] or ""), 0 if row["acctstoptime"] else 1, stamp),
+                    )
+                    ingested += 1
+        return {"success": True, "source": "radacct", "ingested": ingested}
+    return {"success": True, "source": "none", "ingested": 0, "message": "Enable PostgreSQL FreeRADIUS SQL (RIS_RADIUS_SQL_ENABLED=true) to ingest radacct accounting sessions."}
 
 
 @app.get("/payments/return", include_in_schema=False)
@@ -2630,6 +3795,7 @@ def integration_status(user: dict = Depends(need_roles("platform_admin", "owner"
         "flutterwave_credentials_present": bool(configured.get("flutterwave", {}).get("configured")),
         "mtn_momo_live_enabled": bool(configured.get("mtn_momo", {}).get("configured")),
         "airtel_money_live_enabled": bool(configured.get("airtel_money", {}).get("configured")),
+        "sms_forwarder_enabled": bool(configured.get("sms_forwarder", {}).get("configured")),
         "mikrotik_live_enabled": router_online,
         "mikrotik_credentials_present": router_configured,
         "freeradius_live_enabled": radius_ready,
@@ -2685,7 +3851,7 @@ def process_maintenance_once() -> dict:
         expired = conn.execute("SELECT id,tenant_id,customer_id FROM subscriptions WHERE status='active' AND expires_at<=?", (stamp,)).fetchall()
         for subscription in expired:
             conn.execute("UPDATE subscriptions SET status='expired' WHERE id=? AND tenant_id=?", (subscription["id"], subscription["tenant_id"]))
-            accounts = conn.execute("SELECT id,username FROM network_accounts WHERE customer_id=? AND tenant_id=?", (subscription["customer_id"], subscription["tenant_id"])).fetchall()
+            accounts = conn.execute("SELECT id,username,service_type FROM network_accounts WHERE customer_id=? AND tenant_id=?", (subscription["customer_id"], subscription["tenant_id"])).fetchall()
             if accounts:
                 if DATABASE_URL and os.getenv("RIS_RADIUS_SQL_ENABLED", "false").lower() == "true":
                     conn.execute("SAVEPOINT radius_expiry")
@@ -2699,6 +3865,10 @@ def process_maintenance_once() -> dict:
                         conn.execute("RELEASE SAVEPOINT radius_expiry")
                         logger.exception("Could not remove expired accounts from FreeRADIUS")
                 for account in accounts:
+                    try:
+                        sync_routeros_account(conn, subscription["tenant_id"], account["username"], "", {"service_type": account["service_type"]}, enable=False)
+                    except Exception:
+                        logger.warning("Could not disconnect expired RouterOS account %s", account["username"])
                     conn.execute("UPDATE network_accounts SET status='expired',provision_status='expired',updated_at=? WHERE id=?", (stamp, account["id"]))
             expired_count += 1
 
@@ -2728,7 +3898,54 @@ def process_maintenance_once() -> dict:
             conn.execute("UPDATE tenant_subscriptions SET status='suspended',updated_at=? WHERE id=?", (stamp, subscription["id"]))
             conn.execute("UPDATE tenants SET status='suspended' WHERE id=?", (subscription["tenant_id"],))
             suspended_count += 1
-    return {"radius_accounts_retried": radius_retried, "expired_customer_subscriptions": expired_count, "created_saas_invoices": invoice_count, "suspended_isp_workspaces": suspended_count}
+
+        # Process queued webhook retries with exponential backoff
+        webhooks_retried = 0
+        due_jobs = conn.execute("SELECT * FROM webhook_jobs WHERE status='queued' AND next_retry_at<=? ORDER BY created_at LIMIT 50", (stamp,)).fetchall()
+        for job in due_jobs:
+            try:
+                payload = json.loads(job["payload_json"] or "{}")
+                ref_id = str(payload.get("reference_id", ""))
+                attempt = conn.execute("SELECT * FROM payment_attempts WHERE tenant_id=? AND provider=? AND provider_reference=?", (job["tenant_id"], job["provider"], ref_id)).fetchone()
+                payment = conn.execute("SELECT * FROM payments WHERE id=? AND tenant_id=?", (attempt["payment_id"], job["tenant_id"])).fetchone() if attempt else None
+                integration = get_tenant_integration(conn, job["tenant_id"], job["provider"])
+                if not attempt or not payment or not integration:
+                    conn.execute("UPDATE webhook_jobs SET status='failed',last_error='Missing payment or integration',updated_at=? WHERE id=?", (stamp, job["id"]))
+                    continue
+                if job["provider"] == "mtn_momo":
+                    verified = verify_mtn_payment(integration[0], integration[1], dict(attempt), dict(payment))
+                elif job["provider"] == "airtel_money":
+                    verified = verify_airtel_payment(integration[0], integration[1], dict(attempt), dict(payment))
+                else:
+                    conn.execute("UPDATE webhook_jobs SET status='failed',last_error='Unsupported retry provider',updated_at=? WHERE id=?", (stamp, job["id"]))
+                    continue
+                if verified["status"] == "successful":
+                    settle_customer_payment(conn, dict(payment), job["provider"], ref_id)
+                conn.execute("UPDATE webhook_jobs SET status='done',updated_at=? WHERE id=?", (stamp, job["id"]))
+                webhooks_retried += 1
+            except Exception as exc:
+                attempts = int(job["attempts"] or 0) + 1
+                if attempts >= 5:
+                    conn.execute("UPDATE webhook_jobs SET status='failed',attempts=?,last_error=?,updated_at=? WHERE id=?", (attempts, str(exc)[:240], stamp, job["id"]))
+                else:
+                    backoff = (datetime.now(timezone.utc) + timedelta(minutes=2 ** attempts)).isoformat()
+                    conn.execute("UPDATE webhook_jobs SET attempts=?,next_retry_at=?,last_error=?,updated_at=? WHERE id=?", (attempts, backoff, str(exc)[:240], stamp, job["id"]))
+
+        # Prune expired/revoked sessions, expired OTP challenges, and stale unredeemed demo orders
+        sessions_pruned = conn.execute("DELETE FROM auth_sessions WHERE expires_at<=? OR revoked_at IS NOT NULL", (stamp,)).rowcount
+        otps_pruned = conn.execute("DELETE FROM otp_challenges WHERE expires_at<=?", (stamp,)).rowcount
+        orders_pruned = conn.execute("DELETE FROM portal_demo_orders WHERE expires_at<=? AND redeemed_at IS NULL", (stamp,)).rowcount
+
+    return {
+        "radius_accounts_retried": radius_retried,
+        "expired_customer_subscriptions": expired_count,
+        "created_saas_invoices": invoice_count,
+        "suspended_isp_workspaces": suspended_count,
+        "webhooks_retried": webhooks_retried,
+        "sessions_pruned": sessions_pruned,
+        "otps_pruned": otps_pruned,
+        "orders_pruned": orders_pruned,
+    }
 
 
 @app.exception_handler(HTTPException)
