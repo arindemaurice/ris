@@ -25,3 +25,40 @@
 
 /* Customer and platform operations controls */
 .btn-small{padding:7px 9px;border-radius:8px;font-size:11px;white-space:nowrap}.btn-danger{background:#fff0f0;color:#a72d35;border-color:#f3d4d6}.btn-danger:hover{background:#ffe5e6}.inline-tools{display:flex;align-items:center;gap:7px;flex-wrap:wrap}.inline-tools input,.inline-tools select{min-width:150px;max-width:220px;border:1px solid #dce6ed;border-radius:9px;padding:9px 10px;background:#fff;color:#234158;font-size:12px}.table-sub{display:block;color:#8a9aa7;font-size:10px;margin-top:4px;overflow-wrap:anywhere}.table-wrap td{vertical-align:middle}
+
+/* RIS v1.2.0 modals, toasts, actions and print styles */
+.action-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.ris-modal-backdrop{position:fixed;inset:0;z-index:100;background:rgba(6,23,44,.62);backdrop-filter:blur(3px);display:grid;place-items:center;padding:18px;overflow-y:auto}
+.ris-modal{width:min(100%,540px);background:#fff;border:1px solid #dce6ed;border-radius:16px;box-shadow:0 28px 90px rgba(6,23,44,.32);overflow:hidden;color:var(--ink)}
+.ris-modal-head{padding:16px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px}
+.ris-modal-head h3{margin:0;font-size:15px;color:#102b43}
+.ris-modal-close{border:0;background:#f2f6f9;color:#4a6174;width:30px;height:30px;border-radius:8px;font-size:16px;line-height:1}
+.ris-modal-close:hover{background:#e3ecf2}
+.ris-modal-body{padding:18px 20px;max-height:70vh;overflow-y:auto;font-size:12px;line-height:1.55}
+.ris-modal-foot{padding:12px 20px;border-top:1px solid var(--line);display:flex;justify-content:flex-end;gap:8px;background:#f8fafb}
+.ris-toast-stack{position:fixed;right:18px;bottom:18px;z-index:120;display:grid;gap:8px;width:min(360px,calc(100vw - 36px));pointer-events:none}
+.ris-toast{pointer-events:auto;border-radius:11px;padding:11px 14px;font-size:12px;line-height:1.45;font-weight:600;box-shadow:0 14px 36px rgba(6,23,44,.22);border:1px solid #dce6ed;background:#fff;color:#18374e;display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.ris-toast.success{background:#eaf8f1;border-color:#bfe8d3;color:#146848}
+.ris-toast.error{background:#fff0f0;border-color:#f2c7cb;color:#a02935}
+.ris-toast.warn,.ris-toast.warning{background:#fff7e8;border-color:#f0d69b;color:#85570d}
+.ris-toast.info{background:#edf8fc;border-color:#c6e5f0;color:#1e5f7a}
+.ris-toast-close{border:0;background:transparent;color:inherit;font-size:15px;padding:0;line-height:1;opacity:.7}
+.creds-box{background:#f3f8fb;border:1px solid #d5e5ee;border-radius:12px;padding:14px;margin:10px 0;display:grid;gap:8px}
+.creds-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.creds-row code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;font-weight:700;background:#fff;padding:5px 8px;border:1px solid #d5e5ee;border-radius:7px;color:#0e2f4a}
+.voucher-print-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px;margin-top:12px}
+.sidebar-help{width:100%;text-align:left;cursor:pointer}
+.sidebar-help:hover{background:#ffffff14}
+.config-row[data-open-auth]{cursor:pointer}
+.config-row[data-open-auth]:hover{background:#f1f8fb;margin:0 -8px;padding-left:8px;padding-right:8px;border-radius:8px}
+.auth-link-row{display:flex;justify-content:space-between;align-items:center;margin:-4px 0 12px;font-size:11px}
+@media print{
+  .sidebar,.topbar,.page-head .inline-tools,.panel-head .inline-tools,.btn,form,.ris-modal-backdrop,.ris-toast-stack,.notice{display:none!important}
+  .workspace{display:block!important;background:#fff!important}
+  .content{padding:0!important;max-width:none!important}
+  .panel{border:0!important;box-shadow:none!important;margin:0!important}
+  .table-wrap{overflow:visible!important}
+  table{white-space:normal!important}
+  th,td{padding:6px 8px!important;font-size:10px!important;border-color:#ccc!important}
+}

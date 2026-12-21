@@ -369,6 +369,41 @@ def db_conn():
         conn.close()
 
 
+def apply_rls_context(conn, tenant_id: str | None = None, is_platform_admin: bool = False) -> None:
+    """Bind PostgreSQL session GUCs used by migrations/001_postgresql_rls.sql."""
+    if DATABASE_URL and os.getenv("RIS_POSTGRES_RLS_ENABLED", "false").lower() == "true":
+        conn.execute(
+            "SELECT set_config('app.current_tenant_id', ?, true), set_config('app.is_platform_admin', ?, true)",
+            (tenant_id or "", "true" if is_platform_admin else "false"),
+        )
+
+
+def parse_routeros_uptime(value: Any) -> int:
+    text = str(value or "").strip()
+    if not text:
+        return 0
+    if re.fullmatch(r"\d+", text):
+        return int(text)
+    total = 0
+    match_parts = re.findall(r"(\d+)([wdhms])", text.lower())
+    if match_parts:
+        units = {"w": 604800, "d": 86400, "h": 3600, "m": 60, "s": 1}
+        for num, unit in match_parts:
+            total += int(num) * units[unit]
+        return total
+    if ":" in text:
+        parts = text.split(":")
+        try:
+            nums = [int(p) for p in parts]
+            if len(nums) == 3:
+                return nums[0] * 3600 + nums[1] * 60 + nums[2]
+            if len(nums) == 2:
+                return nums[0] * 60 + nums[1]
+        except ValueError:
+            return 0
+    return 0
+
+
 def seed_saas_plans(conn) -> None:
     plans = [
         ("starter", "Starter", 49000, 490000, 500, 3, {"hotspot": True, "pppoe": False, "agents": False, "api": False}),
@@ -1233,6 +1268,142 @@ def change_password(request: Request, data: dict, user: dict = Depends(current_u
     return {"success": True, "message": "Password updated. Other active sessions have been signed out."}
 
 
+@app.post("/api/auth/password-reset/start")
+def password_reset_start(request: Request, data: dict):
+    csrf_check(request)
+    enforce_rate_limit(f"pw_reset_start:{client_ip(request)}", 10, 600, "Too many password reset requests. Please wait and try again.")
+    email = normalize_email(data.get("email", ""))
+    tenant_slug = slugify(str(data.get("tenant_slug", ""))) if data.get("tenant_slug") else ""
+    generic = {"success": True, "challenge_id": "", "message": "If that account exists, recovery instructions have been sent."}
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        return generic
+    with db_conn() as conn:
+        if tenant_slug:
+            user_row = conn.execute(
+                "SELECT u.id,u.tenant_id,u.email,u.phone,u.status FROM users u JOIN tenants t ON t.id=u.tenant_id WHERE u.email=? AND t.slug=? AND u.status='active'",
+                (email, tenant_slug),
+            ).fetchone()
+        else:
+            user_row = conn.execute(
+                "SELECT id,tenant_id,email,phone,status FROM users WHERE email=? AND status='active' ORDER BY created_at ASC LIMIT 1",
+                (email,),
+            ).fetchone()
+    if not user_row:
+        return generic
+    phone = str(user_row["phone"] or "").strip()
+    if re.fullmatch(r"\+\d{10,15}", phone):
+        res = start_challenge(
+            "password_reset",
+            user_row["email"],
+            phone,
+            {"user_id": user_row["id"], "email_only": False},
+            tenant_id=user_row["tenant_id"],
+        )
+        res["email_only"] = False
+        return res
+    with db_conn() as conn:
+        one_hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        recent = conn.execute("SELECT COUNT(*) n FROM otp_challenges WHERE email=? AND created_at>?", (user_row["email"], one_hour_ago)).fetchone()["n"]
+        if recent >= 5:
+            raise HTTPException(429, "Too many verification attempts for this email. Try again later.")
+        cid = uuid.uuid4().hex
+        email_code = f"{secrets.randbelow(900000) + 100000:06d}"
+        created = datetime.now(timezone.utc)
+        expires = (created + timedelta(minutes=OTP_TTL_MINUTES)).isoformat()
+        conn.execute(
+            "INSERT INTO otp_challenges(id,purpose,tenant_id,email,phone,payload_json,email_hash,sms_hash,attempts,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,0,?,?)",
+            (
+                cid,
+                "password_reset",
+                user_row["tenant_id"],
+                user_row["email"],
+                phone,
+                json.dumps({"user_id": user_row["id"], "email_only": True}),
+                otp_digest(email_code, cid, "email"),
+                otp_digest(secrets.token_hex(8), cid, "sms"),
+                expires,
+                created.isoformat(),
+            ),
+        )
+    delivered_email = False
+    try:
+        send_email_otp(user_row["email"], email_code)
+        delivered_email = True
+        log_otp_delivery(cid, "email", user_row["email"], "gmail_smtp", "accepted", "SMTP password reset email accepted.")
+    except Exception as exc:
+        log_otp_delivery(cid, "email", user_row["email"], "gmail_smtp", "development_preview" if DEV_SHOW_OTP else "failed", str(exc))
+        if not DEV_SHOW_OTP:
+            with db_conn() as conn:
+                conn.execute("DELETE FROM otp_challenges WHERE id=?", (cid,))
+            raise HTTPException(502, "Could not deliver password reset code via email. Check SMTP configuration.")
+    response = {
+        "success": True,
+        "challenge_id": cid,
+        "email_only": True,
+        "expires_in_minutes": OTP_TTL_MINUTES,
+        "delivery": {"email": delivered_email, "sms": False},
+        "message": "A six-digit recovery code has been sent to your email address.",
+    }
+    if not delivered_email and DEV_SHOW_OTP:
+        response["development_only_codes"] = {"email": email_code}
+        response["development_notice"] = "Local development only. This field is disabled in production."
+    return response
+
+
+@app.post("/api/auth/password-reset/verify")
+def password_reset_verify(request: Request, data: dict):
+    csrf_check(request)
+    enforce_rate_limit(f"pw_reset_verify:{client_ip(request)}", 15, 300, "Too many verification attempts. Please wait and try again.")
+    challenge_id = str(data.get("challenge_id", "")).strip()
+    email_code = str(data.get("email_code", "")).strip()
+    sms_code = str(data.get("sms_code", "")).strip()
+    new_password = str(data.get("new_password", ""))
+    if len(new_password) < 12:
+        raise HTTPException(400, "New password must contain at least 12 characters.")
+    if not challenge_id:
+        raise HTTPException(400, "Missing password reset challenge ID.")
+    with db_conn() as conn:
+        row = conn.execute("SELECT * FROM otp_challenges WHERE id=? AND purpose='password_reset'", (challenge_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Password reset challenge not found. Start again.")
+    payload = json.loads(row["payload_json"])
+    if payload.get("email_only"):
+        if not re.fullmatch(r"\d{6}", email_code):
+            raise HTTPException(400, "Enter the six-digit email recovery code.")
+        now = datetime.now(timezone.utc)
+        error: tuple[int, str] | None = None
+        with db_conn() as conn:
+            cur_row = conn.execute("SELECT * FROM otp_challenges WHERE id=? AND purpose='password_reset'", (challenge_id,)).fetchone()
+            if not cur_row:
+                error = (404, "Password reset challenge not found. Start again.")
+            elif datetime.fromisoformat(cur_row["expires_at"]) < now:
+                conn.execute("DELETE FROM otp_challenges WHERE id=?", (challenge_id,))
+                error = (410, "Recovery code expired. Start again.")
+            elif cur_row["attempts"] >= OTP_MAX_ATTEMPTS:
+                conn.execute("DELETE FROM otp_challenges WHERE id=?", (challenge_id,))
+                error = (429, "Too many incorrect attempts. Start again.")
+            elif not hmac.compare_digest(cur_row["email_hash"], otp_digest(email_code, challenge_id, "email")):
+                conn.execute("UPDATE otp_challenges SET attempts=attempts+1 WHERE id=?", (challenge_id,))
+                error = (400, "The email recovery code is incorrect.")
+        if error:
+            raise HTTPException(error[0], error[1])
+        verified_payload = payload
+    else:
+        verified = verify_challenge(challenge_id, email_code, sms_code, "password_reset")
+        verified_payload = verified["payload"]
+    target_uid = verified_payload.get("user_id", "")
+    with db_conn() as conn:
+        target = conn.execute("SELECT id,tenant_id,role FROM users WHERE id=? AND status='active'", (target_uid,)).fetchone()
+        if not target:
+            conn.execute("DELETE FROM otp_challenges WHERE id=?", (challenge_id,))
+            raise HTTPException(404, "Account not found or inactive.")
+        conn.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(new_password), target_uid))
+        conn.execute("UPDATE auth_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL", (now_iso(), target_uid))
+        conn.execute("DELETE FROM otp_challenges WHERE id=?", (challenge_id,))
+        audit(conn, dict(target), "password_reset_completed", "user", target_uid)
+    return {"success": True, "message": "Password reset complete. Sign in with your new password."}
+
+
 @app.get("/api/me")
 def me(user: dict = Depends(current_user)):
     result = safe_user(user)
@@ -1599,6 +1770,65 @@ def restore_customer(customer_id: str, request: Request, user: dict = Depends(ne
     return {"success": True, "message": "Customer record restored as pending. Confirm a valid package/payment before reactivating internet access."}
 
 
+@app.get("/api/customers/{customer_id}/network-account")
+def get_customer_network_account(customer_id: str, user: dict = Depends(need_roles("owner", "admin", "support", "network_admin"))):
+    tid = tenant_user(user)
+    with db_conn() as conn:
+        cust = conn.execute("SELECT id,name,service_type,package_id,status FROM customers WHERE id=? AND tenant_id=?", (customer_id, tid)).fetchone()
+        if not cust:
+            raise HTTPException(404, "Customer not found in this ISP workspace.")
+        acct_row = conn.execute(
+            "SELECT * FROM network_accounts WHERE customer_id=? AND tenant_id=? ORDER BY updated_at DESC LIMIT 1",
+            (customer_id, tid),
+        ).fetchone()
+        sub_row = conn.execute(
+            "SELECT s.*, p.name AS package_name FROM subscriptions s JOIN packages p ON p.id=s.package_id "
+            "WHERE s.customer_id=? AND s.tenant_id=? AND s.status='active' ORDER BY s.expires_at DESC LIMIT 1",
+            (customer_id, tid),
+        ).fetchone()
+    account = None
+    if acct_row:
+        creds = decrypt_json(acct_row["password_encrypted"])
+        account = {
+            "id": acct_row["id"],
+            "username": acct_row["username"],
+            "password": creds.get("password", ""),
+            "service_type": acct_row["service_type"],
+            "status": acct_row["status"],
+            "provision_status": acct_row["provision_status"],
+            "updated_at": acct_row["updated_at"],
+        }
+    return {"success": True, "account": account, "active_subscription": dict(sub_row) if sub_row else None}
+
+
+@app.post("/api/customers/{customer_id}/provision")
+def provision_customer_network_account(customer_id: str, request: Request, data: dict | None = None, user: dict = Depends(need_roles("owner", "admin", "network_admin", "support"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    body = data or {}
+    rotate_password = bool(body.get("rotate_password", False))
+    with db_conn() as conn:
+        cust = conn.execute("SELECT * FROM customers WHERE id=? AND tenant_id=? AND status<>'archived'", (customer_id, tid)).fetchone()
+        if not cust:
+            raise HTTPException(404, "Customer not found in this ISP workspace.")
+        package_id = str(body.get("package_id") or cust["package_id"] or "").strip()
+        if not package_id:
+            raise HTTPException(400, "Select a package before provisioning this customer.")
+        package = conn.execute("SELECT * FROM packages WHERE id=? AND tenant_id=? AND active=1", (package_id, tid)).fetchone()
+        if not package:
+            raise HTTPException(404, "Active package not found in this ISP workspace.")
+        service_type = str(package["service_type"])
+        if rotate_password:
+            existing = conn.execute("SELECT id FROM network_accounts WHERE customer_id=? AND tenant_id=? AND service_type=?", (customer_id, tid, service_type)).fetchone()
+            if existing:
+                new_pass = secrets.token_urlsafe(12)[:16]
+                conn.execute("UPDATE network_accounts SET password_encrypted=?,updated_at=? WHERE id=?", (encrypt_json({"password": new_pass}), now_iso(), existing["id"]))
+        acct = ensure_network_account(conn, tid, customer_id, service_type, package)
+        conn.execute("UPDATE customers SET package_id=?,service_type=?,status='active' WHERE id=? AND tenant_id=?", (package_id, service_type, customer_id, tid))
+        audit(conn, user, "customer_network_provisioned", "customer", customer_id, {"package_id": package_id, "rotated": rotate_password, "provision_status": acct["provision_status"]})
+    return {"success": True, "account": acct}
+
+
 @app.get("/api/packages")
 def list_packages(user: dict = Depends(need_roles("owner", "admin", "finance", "support", "network_admin", "agent"))):
     tid = tenant_user(user)
@@ -1784,12 +2014,14 @@ def add_router(request: Request, data: dict, user: dict = Depends(need_roles("ow
     if not name or not host or not 1 <= port <= 65535:
         raise HTTPException(400, "Router name, host and valid API port are required.")
     rid = new_id("RTR")
+    use_ssl = 1 if data.get("use_ssl", True) else 0
+    auto_provision = 1 if data.get("auto_provision", True) else 0
     with db_conn() as conn:
         enforce_plan_limit(conn, tid, "routers")
-        conn.execute("INSERT INTO routers(id,tenant_id,name,host,api_port,site,status,created_at) VALUES(?,?,?,?,?,?,'unverified',?)",
-                     (rid, tid, name, host, port, str(data.get("site", "")), now_iso()))
+        conn.execute("INSERT INTO routers(id,tenant_id,name,host,api_port,site,use_ssl,auto_provision,status,created_at) VALUES(?,?,?,?,?,?,?,?,'unverified',?)",
+                     (rid, tid, name, host, port, str(data.get("site", "")), use_ssl, auto_provision, now_iso()))
         audit(conn, user, "router_registered", "router", rid)
-    return {"success": True, "id": rid, "note": "Router inventory record created. Add its RouterOS API-SSL credentials and run a connection test before using network actions."}
+    return {"success": True, "id": rid, "use_ssl": bool(use_ssl), "note": "Router inventory record created. Add its RouterOS API credentials and run a connection test before using network actions."}
 
 
 @app.put("/api/routers/{router_id}/credentials")
@@ -1836,6 +2068,8 @@ def update_router(router_id: str, request: Request, data: dict, user: dict = Dep
         fields["site"] = str(data["site"] or "").strip()[:120]
     if "auto_provision" in data:
         fields["auto_provision"] = 1 if bool(data["auto_provision"]) else 0
+    if "use_ssl" in data:
+        fields["use_ssl"] = 1 if bool(data["use_ssl"]) else 0
     if not fields:
         raise HTTPException(400, "No router fields supplied.")
     with db_conn() as conn:
@@ -2002,6 +2236,139 @@ def router_disconnect_session(router_id: str, request: Request, data: dict, user
     with db_conn() as conn:
         audit(conn, user, "router_session_disconnected", "router", router_id, {"username": username, "removed": removed, "coa_ack": coa_ack})
     return {"success": True, "username": username, "removed": removed, "coa_ack": coa_ack}
+
+
+@app.post("/api/routers/{router_id}/sync-subscribers")
+def router_sync_subscribers(router_id: str, request: Request, user: dict = Depends(need_roles("owner", "admin", "network_admin"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    with db_conn() as conn:
+        router = conn.execute("SELECT * FROM routers WHERE id=? AND tenant_id=?", (router_id, tid)).fetchone()
+        if not router:
+            raise HTTPException(404, "Router not found.")
+        sec = conn.execute("SELECT secrets_encrypted FROM router_secrets WHERE router_id=? AND tenant_id=?", (router_id, tid)).fetchone()
+        if not sec:
+            raise HTTPException(400, "Save RouterOS API credentials before syncing subscribers.")
+        secrets_data = decrypt_json(sec["secrets_encrypted"])
+        rows = conn.execute(
+            "SELECT na.username,na.password_encrypted,na.service_type,p.validity_hours,p.speed_down_kbps,p.speed_up_kbps "
+            "FROM network_accounts na "
+            "JOIN customers c ON c.id=na.customer_id AND c.tenant_id=na.tenant_id "
+            "JOIN packages p ON p.id=c.package_id AND p.tenant_id=na.tenant_id "
+            "WHERE na.tenant_id=? AND na.status='active' AND c.status='active' "
+            "AND (p.router_id IS NULL OR p.router_id='' OR p.router_id=?) "
+            "AND EXISTS (SELECT 1 FROM subscriptions s WHERE s.customer_id=c.id AND s.tenant_id=na.tenant_id AND s.status='active' AND s.expires_at>?)",
+            (tid, router_id, now_iso()),
+        ).fetchall()
+    synced = 0
+    failed = 0
+    pool = None
+    try:
+        pool, api = router_api_connection(dict(router), secrets_data)
+        hotspot_res = api.get_resource("/ip/hotspot/user")
+        ppp_res = api.get_resource("/ppp/secret")
+        hotspot_map = {r.get("name"): r for r in hotspot_res.get() if r.get("name")}
+        ppp_map = {r.get("name"): r for r in ppp_res.get() if r.get("name")}
+        for row in rows:
+            try:
+                password = decrypt_json(row["password_encrypted"]).get("password", "")
+                service_type = str(row["service_type"] or "hotspot")
+                res = hotspot_res if service_type == "hotspot" else ppp_res
+                existing = (hotspot_map if service_type == "hotspot" else ppp_map).get(row["username"])
+                if existing and (existing.get(".id") or existing.get("id")):
+                    params = {"id": existing.get(".id") or existing.get("id"), "disabled": "no"}
+                    if password:
+                        params["password"] = password
+                    res.set(**params)
+                else:
+                    add_params = {"name": row["username"], "password": password}
+                    if service_type == "hotspot":
+                        add_params["limit-uptime"] = f"{int(row['validity_hours'] or 24)}h"
+                    else:
+                        add_params["service"] = "pppoe"
+                    res.add(**add_params)
+                synced += 1
+            except Exception:
+                failed += 1
+    except Exception as exc:
+        raise HTTPException(502, f"RouterOS subscriber sync failed: {exc}")
+    finally:
+        if pool:
+            try:
+                pool.disconnect()
+            except Exception:
+                pass
+    with db_conn() as conn:
+        conn.execute("UPDATE routers SET status='online',last_seen=? WHERE id=? AND tenant_id=?", (now_iso(), router_id, tid))
+        audit(conn, user, "router_subscribers_synced", "router", router_id, {"synced": synced, "failed": failed})
+    return {"success": True, "synced": synced, "failed": failed}
+
+
+@app.post("/api/routers/{router_id}/import-subscribers")
+def router_import_subscribers(router_id: str, request: Request, user: dict = Depends(need_roles("owner", "admin", "network_admin"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    with db_conn() as conn:
+        router = conn.execute("SELECT * FROM routers WHERE id=? AND tenant_id=?", (router_id, tid)).fetchone()
+        if not router:
+            raise HTTPException(404, "Router not found.")
+        sec = conn.execute("SELECT secrets_encrypted FROM router_secrets WHERE router_id=? AND tenant_id=?", (router_id, tid)).fetchone()
+        if not sec:
+            raise HTTPException(400, "Save RouterOS API credentials before importing subscribers.")
+        secrets_data = decrypt_json(sec["secrets_encrypted"])
+    pool = None
+    hotspot_users: list[dict] = []
+    ppp_users: list[dict] = []
+    try:
+        pool, api = router_api_connection(dict(router), secrets_data)
+        try:
+            hotspot_users = list(api.get_resource("/ip/hotspot/user").get())
+        except Exception:
+            hotspot_users = []
+        try:
+            ppp_users = list(api.get_resource("/ppp/secret").get())
+        except Exception:
+            ppp_users = []
+    except Exception as exc:
+        raise HTTPException(502, f"RouterOS subscriber import failed: {exc}")
+    finally:
+        if pool:
+            try:
+                pool.disconnect()
+            except Exception:
+                pass
+    imported = 0
+    skipped = 0
+    candidates = [("hotspot", row) for row in hotspot_users] + [("pppoe", row) for row in ppp_users]
+    with db_conn() as conn:
+        existing_usernames = {r["username"] for r in conn.execute("SELECT username FROM network_accounts WHERE tenant_id=?", (tid,)).fetchall()}
+        for service_type, row in candidates:
+            uname = str(row.get("name") or "").strip()
+            if not uname or uname == "default-trial" or uname in existing_usernames:
+                skipped += 1
+                continue
+            enforce_plan_limit(conn, tid, "customers")
+            cid = new_id("CUS")
+            nid = new_id("NET")
+            stamp = now_iso()
+            disabled = str(row.get("disabled", "false")).lower() in ("true", "yes", "1")
+            status = "suspended" if disabled else "active"
+            raw_pass = str(row.get("password") or "") or secrets.token_urlsafe(12)[:16]
+            comment = str(row.get("comment") or "").strip()
+            display_name = comment[:100] if len(comment) >= 2 else uname[:100]
+            conn.execute(
+                "INSERT INTO customers(id,tenant_id,name,email,phone,address,service_type,status,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (cid, tid, display_name, "", "", f"Imported from {router['name']}", service_type, status, stamp),
+            )
+            conn.execute(
+                "INSERT INTO network_accounts(id,tenant_id,customer_id,username,password_encrypted,service_type,status,provision_status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'provisioned_routeros',?,?)",
+                (nid, tid, cid, uname, encrypt_json({"password": raw_pass}), service_type, status, stamp, stamp),
+            )
+            existing_usernames.add(uname)
+            imported += 1
+        conn.execute("UPDATE routers SET status='online',last_seen=? WHERE id=? AND tenant_id=?", (now_iso(), router_id, tid))
+        audit(conn, user, "router_subscribers_imported", "router", router_id, {"imported": imported, "skipped": skipped})
+    return {"success": True, "imported": imported, "skipped": skipped}
 
 
 @app.post("/api/routers/{router_id}/test")
@@ -2684,6 +3051,55 @@ def public_portal_redeem_voucher(tenant_slug: str, request: Request, data: dict)
     if network_credentials:
         resp["network_credentials"] = network_credentials
     return resp
+
+
+@app.post("/api/portal/redeem-voucher")
+def customer_portal_redeem_voucher(request: Request, data: dict, user: dict = Depends(need_roles("customer"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    enforce_rate_limit(f"cust_voucher:{client_ip(request)}:{tid}", 10, 300, "Too many voucher attempts. Please wait a few minutes.")
+    code = re.sub(r"[^A-Za-z0-9-]", "", str(data.get("code", "")).strip()).upper()
+    if not code:
+        raise HTTPException(400, "Enter a voucher code.")
+    with db_conn() as conn:
+        customer = conn.execute("SELECT * FROM customers WHERE user_id=? AND tenant_id=?", (user["id"], tid)).fetchone()
+        if not customer:
+            raise HTTPException(404, "Customer account not found in this workspace.")
+        voucher = conn.execute(
+            "SELECT v.*,p.name AS package_name,p.validity_hours,p.data_limit_mb,p.price_minor,p.currency,p.service_type,p.speed_down_kbps,p.speed_up_kbps,p.device_limit,p.router_id "
+            "FROM vouchers v JOIN packages p ON p.id=v.package_id AND p.tenant_id=v.tenant_id "
+            "WHERE v.code=? AND v.tenant_id=? AND v.status='unused' AND p.active=1",
+            (code, tid),
+        ).fetchone()
+        if not voucher:
+            raise HTTPException(400, "Voucher is invalid, already used or unavailable.")
+        if voucher["expires_at"] and datetime.fromisoformat(voucher["expires_at"]) < datetime.now(timezone.utc):
+            conn.execute("UPDATE vouchers SET status='expired' WHERE code=? AND tenant_id=?", (code, tid))
+            raise HTTPException(410, "This voucher has expired.")
+        stamp = now_iso()
+        claim = conn.execute("UPDATE vouchers SET status='used',redeemed_by=?,redeemed_at=? WHERE code=? AND tenant_id=? AND status='unused'", (customer["id"], stamp, code, tid))
+        if claim.rowcount != 1:
+            raise HTTPException(409, "Voucher has already been redeemed.")
+        sub_id = new_id("SUB")
+        starts = datetime.now(timezone.utc)
+        expires = starts + timedelta(hours=int(voucher["validity_hours"]))
+        conn.execute(
+            "INSERT INTO subscriptions(id,tenant_id,customer_id,package_id,status,starts_at,expires_at,data_limit_mb,data_used_mb,created_at) VALUES(?,?,?,?,'active',?,?,?,0,?)",
+            (sub_id, tid, customer["id"], voucher["package_id"], starts.isoformat(), expires.isoformat(), voucher["data_limit_mb"], stamp),
+        )
+        conn.execute("UPDATE customers SET package_id=?,status='active' WHERE id=? AND tenant_id=?", (voucher["package_id"], customer["id"], tid))
+        acct = ensure_network_account(conn, tid, customer["id"], str(voucher["service_type"]), voucher)
+        if voucher["assigned_agent"]:
+            credit_agent_commission(conn, tid, voucher["assigned_agent"], int(voucher["price_minor"]), code, f"Voucher {code} redeemed")
+        audit(conn, user, "customer_portal_voucher_redeemed", "voucher", code, {"customer_id": customer["id"], "subscription_id": sub_id})
+    return {
+        "success": True,
+        "package": voucher["package_name"],
+        "expires_at": expires.isoformat(),
+        "subscription_id": sub_id,
+        "network_credentials": {"username": acct["username"], "password": acct["password"], "provision_status": acct["provision_status"]},
+        "message": f"Voucher redeemed. {voucher['package_name']} is now active.",
+    }
 
 
 @app.post("/api/portal/purchase")
@@ -3708,6 +4124,25 @@ def update_staff(staff_id: str, request: Request, data: dict, user: dict = Depen
     return {"success": True, "role": role, "status": status}
 
 
+@app.post("/api/staff/{staff_id}/reset-password")
+def reset_staff_password(staff_id: str, request: Request, data: dict, user: dict = Depends(need_roles("owner", "admin"))):
+    csrf_check(request)
+    tid = tenant_user(user)
+    new_password = str(data.get("new_password", ""))
+    if len(new_password) < 12:
+        raise HTTPException(400, "New password must contain at least 12 characters.")
+    with db_conn() as conn:
+        target = conn.execute("SELECT id,role,email FROM users WHERE id=? AND tenant_id=? AND role<>'customer'", (staff_id, tid)).fetchone()
+        if not target:
+            raise HTTPException(404, "Staff user not found.")
+        if target["role"] == "owner" and user["role"] != "owner":
+            raise HTTPException(403, "Admins cannot reset the workspace owner's password.")
+        conn.execute("UPDATE users SET password_hash=? WHERE id=? AND tenant_id=?", (hash_password(new_password), staff_id, tid))
+        conn.execute("UPDATE auth_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL", (now_iso(), staff_id))
+        audit(conn, user, "staff_password_reset", "user", staff_id, {"email": target["email"]})
+    return {"success": True, "message": "Staff password reset and active sessions revoked."}
+
+
 @app.get("/api/usage")
 def get_usage(user: dict = Depends(need_roles("owner", "admin", "network_admin", "support", "customer"))):
     tid = tenant_user(user)
@@ -3736,27 +4171,111 @@ def sync_usage(request: Request, user: dict = Depends(need_roles("owner", "admin
     csrf_check(request)
     tid = tenant_user(user)
     ingested = 0
+    sources: list[str] = []
     stamp = now_iso()
-    if DATABASE_URL and os.getenv("RIS_RADIUS_SQL_ENABLED", "false").lower() == "true":
-        with db_conn() as conn:
-            accounts = {r["username"]: r["customer_id"] for r in conn.execute("SELECT username,customer_id FROM network_accounts WHERE tenant_id=?", (tid,)).fetchall()}
-            if accounts:
-                placeholders = ",".join("?" for _ in accounts)
-                rad_rows = conn.execute(
-                    f"SELECT acctsessionid,username,acctinputoctets,acctoutputoctets,acctsessiontime,callingstationid,framedipaddress,acctstoptime FROM radacct WHERE username IN ({placeholders}) ORDER BY acctstarttime DESC LIMIT 500",
-                    tuple(accounts.keys()),
-                ).fetchall()
-                for row in rad_rows:
-                    uid = f"USG-RAD-{row['acctsessionid']}"[:64]
+    with db_conn() as conn:
+        accounts = {r["username"]: r["customer_id"] for r in conn.execute("SELECT username,customer_id FROM network_accounts WHERE tenant_id=?", (tid,)).fetchall()}
+        if DATABASE_URL and os.getenv("RIS_RADIUS_SQL_ENABLED", "false").lower() == "true" and accounts:
+            placeholders = ",".join("?" for _ in accounts)
+            rad_rows = conn.execute(
+                f"SELECT acctsessionid,username,acctinputoctets,acctoutputoctets,acctsessiontime,callingstationid,framedipaddress,acctstoptime FROM radacct WHERE username IN ({placeholders}) ORDER BY acctstarttime DESC LIMIT 500",
+                tuple(accounts.keys()),
+            ).fetchall()
+            for row in rad_rows:
+                uid = f"USG-RAD-{row['acctsessionid']}"[:64]
+                conn.execute(
+                    "INSERT INTO usage_sessions(id,tenant_id,customer_id,username,service_type,session_id,bytes_in,bytes_out,uptime_seconds,caller_id,ip_address,active,updated_at) "
+                    "VALUES(?,?,?,?,'radius',?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(id) DO UPDATE SET bytes_in=excluded.bytes_in,bytes_out=excluded.bytes_out,uptime_seconds=excluded.uptime_seconds,active=excluded.active,updated_at=excluded.updated_at",
+                    (uid, tid, accounts.get(row["username"]), row["username"], row["acctsessionid"], int(row["acctinputoctets"] or 0), int(row["acctoutputoctets"] or 0), int(row["acctsessiontime"] or 0), str(row["callingstationid"] or ""), str(row["framedipaddress"] or ""), 0 if row["acctstoptime"] else 1, stamp),
+                )
+                ingested += 1
+            sources.append("radacct")
+        routers = conn.execute(
+            "SELECT r.*, rs.secrets_encrypted FROM routers r JOIN router_secrets rs ON rs.router_id=r.id AND rs.tenant_id=r.tenant_id "
+            "WHERE r.tenant_id=? AND r.status='online'",
+            (tid,),
+        ).fetchall()
+    router_sessions_ingested = 0
+    for router in routers:
+        secrets_data = decrypt_json(router["secrets_encrypted"])
+        pool = None
+        try:
+            pool, api = router_api_connection(dict(router), secrets_data)
+            try:
+                hs_active = list(api.get_resource("/ip/hotspot/active").get())
+            except Exception:
+                hs_active = []
+            try:
+                ppp_active = list(api.get_resource("/ppp/active").get())
+            except Exception:
+                ppp_active = []
+            with db_conn() as conn:
+                conn.execute("UPDATE usage_sessions SET active=0,updated_at=? WHERE tenant_id=? AND router_id=? AND active=1", (stamp, tid, router["id"]))
+                for row in hs_active:
+                    uname = str(row.get("user") or "").strip()
+                    if not uname:
+                        continue
+                    uid = f"USG-ROS-{router['id']}-{uname}"[:64]
                     conn.execute(
-                        "INSERT INTO usage_sessions(id,tenant_id,customer_id,username,service_type,session_id,bytes_in,bytes_out,uptime_seconds,caller_id,ip_address,active,updated_at) "
-                        "VALUES(?,?,?,?,'radius',?,?,?,?,?,?,?,?) "
-                        "ON CONFLICT(id) DO UPDATE SET bytes_in=excluded.bytes_in,bytes_out=excluded.bytes_out,uptime_seconds=excluded.uptime_seconds,active=excluded.active,updated_at=excluded.updated_at",
-                        (uid, tid, accounts.get(row["username"]), row["username"], row["acctsessionid"], int(row["acctinputoctets"] or 0), int(row["acctoutputoctets"] or 0), int(row["acctsessiontime"] or 0), str(row["callingstationid"] or ""), str(row["framedipaddress"] or ""), 0 if row["acctstoptime"] else 1, stamp),
+                        "INSERT INTO usage_sessions(id,tenant_id,customer_id,username,router_id,service_type,session_id,bytes_in,bytes_out,uptime_seconds,caller_id,ip_address,active,updated_at) "
+                        "VALUES(?,?,?,?,?,'hotspot',?,?,?,?,?,?,1,?) "
+                        "ON CONFLICT(id) DO UPDATE SET customer_id=excluded.customer_id,bytes_in=excluded.bytes_in,bytes_out=excluded.bytes_out,uptime_seconds=excluded.uptime_seconds,caller_id=excluded.caller_id,ip_address=excluded.ip_address,active=1,updated_at=excluded.updated_at",
+                        (
+                            uid,
+                            tid,
+                            accounts.get(uname),
+                            uname,
+                            router["id"],
+                            str(row.get(".id") or row.get("id") or uname),
+                            int(row.get("bytes-in") or 0),
+                            int(row.get("bytes-out") or 0),
+                            parse_routeros_uptime(row.get("uptime")),
+                            str(row.get("mac-address") or ""),
+                            str(row.get("address") or ""),
+                            stamp,
+                        ),
                     )
-                    ingested += 1
-        return {"success": True, "source": "radacct", "ingested": ingested}
-    return {"success": True, "source": "none", "ingested": 0, "message": "Enable PostgreSQL FreeRADIUS SQL (RIS_RADIUS_SQL_ENABLED=true) to ingest radacct accounting sessions."}
+                    router_sessions_ingested += 1
+                for row in ppp_active:
+                    uname = str(row.get("name") or "").strip()
+                    if not uname:
+                        continue
+                    uid = f"USG-ROS-{router['id']}-{uname}"[:64]
+                    conn.execute(
+                        "INSERT INTO usage_sessions(id,tenant_id,customer_id,username,router_id,service_type,session_id,bytes_in,bytes_out,uptime_seconds,caller_id,ip_address,active,updated_at) "
+                        "VALUES(?,?,?,?,?,'pppoe',?,?,?,?,?,?,1,?) "
+                        "ON CONFLICT(id) DO UPDATE SET customer_id=excluded.customer_id,bytes_in=excluded.bytes_in,bytes_out=excluded.bytes_out,uptime_seconds=excluded.uptime_seconds,caller_id=excluded.caller_id,ip_address=excluded.ip_address,active=1,updated_at=excluded.updated_at",
+                        (
+                            uid,
+                            tid,
+                            accounts.get(uname),
+                            uname,
+                            router["id"],
+                            str(row.get(".id") or row.get("id") or uname),
+                            int(row.get("bytes-in") or 0),
+                            int(row.get("bytes-out") or 0),
+                            parse_routeros_uptime(row.get("uptime")),
+                            str(row.get("caller-id") or ""),
+                            str(row.get("address") or ""),
+                            stamp,
+                        ),
+                    )
+                    router_sessions_ingested += 1
+            if "routeros" not in sources:
+                sources.append("routeros")
+        except Exception as exc:
+            logger.warning("RouterOS usage sync failed for router %s: %s", router["id"], exc)
+        finally:
+            if pool:
+                try:
+                    pool.disconnect()
+                except Exception:
+                    pass
+    total = ingested + router_sessions_ingested
+    if not sources:
+        return {"success": True, "source": "none", "sources": [], "ingested": 0, "message": "Connect an online MikroTik router or enable PostgreSQL FreeRADIUS SQL (RIS_RADIUS_SQL_ENABLED=true) to ingest accounting sessions."}
+    return {"success": True, "source": ",".join(sources), "sources": sources, "ingested": total}
 
 
 @app.get("/payments/return", include_in_schema=False)

@@ -40,6 +40,12 @@ RIS aims to be the complete operational backbone for independent ISPs, WISPs, an
   - Airtel Money Uganda adapter, Android SMS Forwarder webhook (`/api/webhooks/sms/{tenant}`), and durable `webhook_jobs` retry queue (code complete; live merchant certification pending #13).
   - RouterOS subscriber provisioning, active session disconnect, RFC 5176 UDP CoA/Disconnect helper, and `radacct` usage sync (code complete; hardware lab certification pending #14).
   - PostgreSQL RLS policy script (`backend/migrations/001_postgresql_rls.sql`) and SQLite-to-PostgreSQL migration CLI (`backend/migrate_sqlite_to_postgres.py`) (#12).
+- [x] **v1.2.0 End-to-End Functional Release:**
+  - Self-service OTP password recovery (`password-reset/start` & `verify`), staff password reset with session revocation, and `apply_rls_context()` helper.
+  - Direct customer network-account lookup, staff provisioning/password rotation, and authenticated customer portal voucher redemption (`/api/portal/redeem-voucher`).
+  - RouterOS `use_ssl` toggle (`8729` SSL vs `8728` VPN/LAN plain API), bulk `/sync-subscribers` & `/import-subscribers`, and active Hotspot/PPPoE session ingestion inside `/api/usage/sync`.
+  - Complete CSP-clean in-app modal/toast UX (zero `prompt`/`confirm`/`alert`), **Usage & sessions** and **Audit log** views, agent ledger modal, custom-domain auto-detection, live MoMo polling, and MikroTik `link-login-only` Wi-Fi connect form.
+  - Updated Windows launchers (`start_windows.ps1`, `run_all_windows.bat`) and live HTTP smoke verification.
 
 ---
 

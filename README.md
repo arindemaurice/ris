@@ -11,6 +11,16 @@ RIS is built to replace fragmented spreadsheets, manual router edits, and discon
 - **Multi-Tenant SaaS & Reseller Scale:** Isolate each ISP in its own workspace with role-based staff permissions, agent/reseller commission tracking, a customer self-service portal, and a built-in SaaS subscription engine (plans, trials, grace windows, and dunning).
 - **Security-First Engineering:** Protect tenant credentials with at-rest Fernet encryption, dual-channel OTP onboarding, CSRF/CSP/rate-limit defenses, SSRF host validation, and a clear roadmap to PostgreSQL Row-Level Security (RLS) and full production observability.
 
+Release **v1.2.0** builds on v1.1.0 to make every user-facing workflow end-to-end functional inside a strict CSP (`script-src 'self'`) UI with zero browser `prompt`/`confirm`/`alert` dialogs. Key additions in v1.2.0:
+
+- **Self-Service OTP Password Recovery & Staff Password Reset:** `POST /api/auth/password-reset/start`, `POST /api/auth/password-reset/verify` (dual-OTP when phone is present, email-only otherwise), and `POST /api/staff/{id}/reset-password` (revoking old sessions).
+- **Direct Customer Provisioning & Credentials Lookup:** `GET /api/customers/{id}/network-account` and `POST /api/customers/{id}/provision` (with optional password rotation), plus a **Credentials** modal in the customer directory.
+- **Authenticated Customer Voucher Redemption & Portal Self-Service:** `POST /api/portal/redeem-voucher`, live pending-payment verification, and per-customer data usage table inside the subscriber portal.
+- **RouterOS Plain/SSL Transport, Bulk Sync, Import & Usage Sync:** Support for both API-SSL (`8729`) and VPN/LAN plain API (`8728`), `POST /api/routers/{id}/sync-subscribers`, `POST /api/routers/{id}/import-subscribers`, and active Hotspot/PPPoE session ingestion in `POST /api/usage/sync`.
+- **PostgreSQL RLS Context Helper:** Added `apply_rls_context()` helper bound to `app.current_tenant_id` / `app.is_platform_admin` GUCs for `migrations/001_postgresql_rls.sql`.
+- **Complete In-App UX & Custom-Domain Portal Routing:** Custom modal/toast system, **Usage & sessions** and **Audit log** views, full package/router/staff/customer/invoice/voucher controls, agent ledger modal, CSV exports, live MoMo polling + MikroTik `link-login-only` POST connect form, and automatic custom-domain resolution via `/api/public/portal-by-host`.
+- **Windows Launchers:** `backend/start_windows.ps1` and `backend/run_all_windows.bat` auto-detect either `backend/.venv` or repository-root `.venv` and run `setup.py` when `.env` is missing.
+
 Release **v1.0.0** is the first public RIS release, incorporating the accumulated v2.4.0 operations foundation, v2.5.0 deployment improvements, v2.6.0 payment-settlement/network-monitoring hardening, and subsequent security hardening fixes. This release combines the unified RIS public website and workspace UI with a connected FastAPI backend, SQLite local mode, an optional PostgreSQL deployment, provider adapters, RouterOS API-SSL actions, a FreeRADIUS SQL provisioning path, and a recurring maintenance worker.
 
 > **First-publication package:** See [ROADMAP.md](ROADMAP.md), [INSTALLATION-GUIDE.md](INSTALLATION-GUIDE.md), [PUBLISHING-CHECKLIST.md](PUBLISHING-CHECKLIST.md), [SECURITY.md](SECURITY.md) and [RELEASE-NOTES-v1.0.0.md](RELEASE-NOTES-v1.0.0.md) before deploying.

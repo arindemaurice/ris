@@ -1028,3 +1028,217 @@ def test_routeros_provisioning_disconnect_coa_and_live_portal_voucher(client, mo
     with patch.object(socket, "socket", lambda *args, **kwargs: FakeSock()):
         assert orig_send_disconnect("192.0.2.1", "CoA!Secret", creds["username"]) is True
     assert sent_packets and sent_packets[0][0][0] == 40
+
+
+def test_password_reset_and_staff_reset(client):
+    register_isp(client, "pwreset-ug", "owner@pwreset.test", "+256700020001")
+    h = csrf(client)
+
+    # Create a staff admin without phone number (email-only reset) and a support user
+    s_admin = client.post("/api/staff", headers=h, json={
+        "full_name": "Reset Admin", "email": "admin@pwreset.test",
+        "role": "admin", "password": "OldAdminPassword!1",
+    })
+    assert s_admin.status_code == 200, s_admin.text
+    admin_id = s_admin.json()["id"]
+
+    # Non-existent email returns generic success with empty challenge_id
+    missing = client.post("/api/auth/password-reset/start", headers=h, json={"email": "nobody@pwreset.test"})
+    assert missing.status_code == 200 and missing.json()["challenge_id"] == ""
+
+    # Dual-channel OTP password reset for owner (has international phone)
+    start_owner = client.post("/api/auth/password-reset/start", headers=h, json={"email": "owner@pwreset.test", "tenant_slug": "pwreset-ug"})
+    assert start_owner.status_code == 200, start_owner.text
+    so = start_owner.json()
+    assert so["challenge_id"] and so["email_only"] is False
+    codes = so["development_only_codes"]
+    ver_owner = client.post("/api/auth/password-reset/verify", headers=h, json={
+        "challenge_id": so["challenge_id"],
+        "email_code": codes["email"], "sms_code": codes["sms"],
+        "new_password": "NewOwnerPassword!99",
+    })
+    assert ver_owner.status_code == 200, ver_owner.text
+
+    # Confirm owner logs in with new password
+    client.post("/api/auth/logout", headers=h, json={})
+    h = csrf(client)
+    assert client.post("/api/auth/login", headers=h, json={
+        "email": "owner@pwreset.test", "password": "NewOwnerPassword!99", "tenant_slug": "pwreset-ug",
+    }).status_code == 200
+
+    # Email-only reset for admin without phone
+    h = csrf(client)
+    start_admin = client.post("/api/auth/password-reset/start", headers=h, json={"email": "admin@pwreset.test", "tenant_slug": "pwreset-ug"})
+    assert start_admin.status_code == 200, start_admin.text
+    sa = start_admin.json()
+    assert sa["email_only"] is True and sa["challenge_id"]
+    ver_admin = client.post("/api/auth/password-reset/verify", headers=h, json={
+        "challenge_id": sa["challenge_id"],
+        "email_code": sa["development_only_codes"]["email"],
+        "new_password": "ResetAdminPassword!22",
+    })
+    assert ver_admin.status_code == 200, ver_admin.text
+
+    # Owner resets staff password directly
+    reset_direct = client.post(f"/api/staff/{admin_id}/reset-password", headers=h, json={"new_password": "OwnerForcedPass!33"})
+    assert reset_direct.status_code == 200, reset_direct.text
+
+    # Admin cannot reset owner's password
+    owner_id = client.get("/api/me").json()["user"]["id"]
+    client.post("/api/auth/logout", headers=h, json={})
+    h = csrf(client)
+    assert client.post("/api/auth/login", headers=h, json={
+        "email": "admin@pwreset.test", "password": "OwnerForcedPass!33", "tenant_slug": "pwreset-ug",
+    }).status_code == 200
+    h = csrf(client)
+    forbidden = client.post(f"/api/staff/{owner_id}/reset-password", headers=h, json={"new_password": "SneakyPassword!99"})
+    assert forbidden.status_code == 403
+
+
+def test_customer_provision_portal_voucher_and_custom_domain(client):
+    register_isp(client, "prov-ug", "owner@prov.test", "+256700020010")
+    h = csrf(client)
+    assert client.patch("/api/tenant/settings", headers=h, json={"custom_domain": "wifi.prov-ug.example"}).status_code == 200
+    by_host = client.get("/api/public/portal-by-host", params={"host": "wifi.prov-ug.example"})
+    assert by_host.status_code == 200 and by_host.json()["tenant"]["slug"] == "prov-ug"
+
+    pkg_id = client.post("/api/packages", headers=h, json={"name": "Weekly 10G", "service_type": "hotspot", "price": 10000, "validity_hours": 168}).json()["id"]
+    cust_id = client.post("/api/customers", headers=h, json={
+        "name": "Bob Subscriber", "email": "bob@prov.test", "phone": "+256700020011", "service_type": "hotspot", "package_id": pkg_id,
+    }).json()["id"]
+
+    # Direct provision + credentials lookup + password rotation
+    p1 = client.post(f"/api/customers/{cust_id}/provision", headers=h, json={"package_id": pkg_id})
+    assert p1.status_code == 200, p1.text
+    pw1 = p1.json()["account"]["password"]
+    acct = client.get(f"/api/customers/{cust_id}/network-account")
+    assert acct.status_code == 200 and acct.json()["account"]["password"] == pw1
+
+    p2 = client.post(f"/api/customers/{cust_id}/provision", headers=h, json={"package_id": pkg_id, "rotate_password": True})
+    assert p2.status_code == 200 and p2.json()["account"]["password"] != pw1
+
+    # Enable growth plan so agents feature is active, then create agent + voucher assigned to agent
+    with ris.db_conn() as conn:
+        tid = conn.execute("SELECT id FROM tenants WHERE slug='prov-ug'").fetchone()["id"]
+        conn.execute("UPDATE tenants SET plan='Growth' WHERE id=?", (tid,))
+        conn.execute("UPDATE tenant_subscriptions SET plan_code='growth' WHERE tenant_id=?", (tid,))
+    ag_resp = client.post("/api/agents", headers=h, json={"name": "Kampala Kiosk", "phone": "+256700020012", "commission_rate": 10})
+    assert ag_resp.status_code == 200, ag_resp.text
+    ag = ag_resp.json()["id"]
+    code = client.post("/api/vouchers/generate", headers=h, json={"package_id": pkg_id, "count": 1}).json()["codes"][0]
+    with ris.db_conn() as conn:
+        conn.execute("UPDATE vouchers SET assigned_agent=? WHERE code=?", (ag, code))
+
+    # Signed-in customer redeems voucher via /api/portal/redeem-voucher
+    client.post("/api/auth/logout", headers=h, json={})
+    h = csrf(client)
+    st = client.post("/api/auth/register/customer/start", headers=h, json={
+        "tenant_slug": "prov-ug", "full_name": "Portal Bob", "email": "pbob@prov.test",
+        "phone": "+256700020013", "password": "CustomerPassword!12",
+    }).json()
+    ver = client.post("/api/auth/register/customer/verify", headers=h, json={
+        "challenge_id": st["challenge_id"],
+        "email_code": st["development_only_codes"]["email"],
+        "sms_code": st["development_only_codes"]["sms"],
+    })
+    assert ver.status_code == 200, ver.text
+    h = csrf(client)
+    red = client.post("/api/portal/redeem-voucher", headers=h, json={"code": code})
+    assert red.status_code == 200, red.text
+    assert red.json()["network_credentials"]["username"]
+    assert red.json()["package"] == "Weekly 10G"
+
+    # Re-using the same voucher fails
+    assert client.post("/api/portal/redeem-voucher", headers=h, json={"code": code}).status_code == 400
+
+    # Verify agent received 10% commission (1000 UGX)
+    with ris.db_conn() as conn:
+        bal = conn.execute("SELECT balance_minor FROM agents WHERE id=?", (ag,)).fetchone()["balance_minor"]
+    assert bal == 1000
+
+
+def test_router_plain_api_sync_import_and_usage_sync(client, monkeypatch):
+    import types
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("RIS_CREDENTIALS_KEY", Fernet.generate_key().decode())
+    register_isp(client, "ros-bulk-ug", "owner@rosbulk.test", "+256700020020")
+    h = csrf(client)
+
+    rtr = client.post("/api/routers", headers=h, json={
+        "name": "VPN Branch", "host": "10.10.0.1", "api_port": 8728, "use_ssl": False,
+    })
+    assert rtr.status_code == 200 and rtr.json()["use_ssl"] is False, rtr.text
+    rid = rtr.json()["id"]
+    assert client.put(f"/api/routers/{rid}/credentials", headers=h, json={"api_username": "api", "api_password": "secret"}).status_code == 200
+
+    # Create active subscriber with active subscription so /sync-subscribers pushes it
+    pkg_id = client.get("/api/packages").json()["items"][0]["id"]
+    cust_id = client.post("/api/customers", headers=h, json={
+        "name": "Sync Sub", "email": "sync@rosbulk.test", "phone": "+256700020021", "service_type": "hotspot", "package_id": pkg_id,
+    }).json()["id"]
+    prov = client.post(f"/api/customers/{cust_id}/provision", headers=h, json={"package_id": pkg_id}).json()["account"]
+    with ris.db_conn() as conn:
+        tid = conn.execute("SELECT tenant_id FROM customers WHERE id=?", (cust_id,)).fetchone()["tenant_id"]
+        conn.execute(
+            "INSERT INTO subscriptions(id,tenant_id,customer_id,package_id,status,starts_at,expires_at,data_limit_mb,data_used_mb,created_at) VALUES('SUB-SYNC1',?,?,?,'active',?,?,0,0,?)",
+            (tid, cust_id, pkg_id, ris.now_iso(), "2099-01-01T00:00:00+00:00", ris.now_iso()),
+        )
+
+    ops = []
+    seen_ssl = []
+
+    class FakeRes:
+        def __init__(self, path):
+            self.path = path
+        def get(self):
+            if self.path == "/ip/hotspot/user":
+                return [
+                    {"name": "default-trial", "disabled": "false"},
+                    {"name": "legacy_hs_1", "password": "pw1", "comment": "Legacy One", "disabled": "false"},
+                ]
+            if self.path == "/ppp/secret":
+                return [{"name": "legacy_ppp_1", "password": "pw2", "comment": "Legacy PPP", "disabled": "true"}]
+            if self.path == "/ip/hotspot/active":
+                return [{".id": "*1", "user": prov["username"], "bytes-in": "2048", "bytes-out": "1024", "uptime": "1h2m3s", "mac-address": "AA:BB:CC:DD:EE:FF", "address": "10.5.50.10"}]
+            if self.path == "/ppp/active":
+                return [{".id": "*2", "name": "legacy_ppp_1", "bytes-in": "4096", "bytes-out": "512", "uptime": "00:05:00", "caller-id": "11:22:33:44:55:66", "address": "10.6.0.5"}]
+            return []
+        def add(self, **kw):
+            ops.append((self.path, "add", kw))
+        def set(self, **kw):
+            ops.append((self.path, "set", kw))
+
+    class FakeApi:
+        def get_resource(self, path):
+            return FakeRes(path)
+
+    class FakePool:
+        def __init__(self, host, username, password, port, plaintext_login, use_ssl, ssl_verify, ssl_verify_hostname):
+            seen_ssl.append((port, use_ssl, ssl_verify))
+        def get_api(self):
+            return FakeApi()
+        def disconnect(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "routeros_api", types.SimpleNamespace(RouterOsApiPool=FakePool))
+
+    # Sync active subscribers
+    sy = client.post(f"/api/routers/{rid}/sync-subscribers", headers=h, json={})
+    assert sy.status_code == 200, sy.text
+    assert sy.json()["synced"] == 1
+    assert seen_ssl[-1] == (8728, False, False)
+    assert any(p == "/ip/hotspot/user" and op == "add" and kw.get("name") == prov["username"] for p, op, kw in ops)
+
+    # Import existing RouterOS subscribers (skips default-trial)
+    imp = client.post(f"/api/routers/{rid}/import-subscribers", headers=h, json={})
+    assert imp.status_code == 200, imp.text
+    assert imp.json()["imported"] == 2 and imp.json()["skipped"] == 1
+
+    # RouterOS usage sync ingests active Hotspot & PPPoE sessions
+    us = client.post("/api/usage/sync", headers=h, json={})
+    assert us.status_code == 200, us.text
+    assert us.json()["ingested"] == 2 and "routeros" in us.json()["sources"]
+    usage = client.get("/api/usage").json()
+    assert usage["summary"]["active_sessions"] == 2
+    assert usage["summary"]["bytes_in"] == 6144
