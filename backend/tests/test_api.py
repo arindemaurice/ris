@@ -1012,7 +1012,11 @@ def test_routeros_provisioning_disconnect_coa_and_live_portal_voucher(client, mo
         def sendto(self, data, addr):
             sent_packets.append((data, addr))
         def recvfrom(self, size):
-            return b"\x29\x01\x00\x14" + b"\x00" * 16, ("192.0.2.1", 1700)
+            import hashlib, struct
+            req = sent_packets[-1][0]
+            hdr = struct.pack("!BBH", 41, req[1], 20)
+            resp_auth = hashlib.md5(hdr + req[4:20] + b"CoA!Secret").digest()
+            return hdr + resp_auth, ("192.0.2.1", 1700)
         def close(self):
             pass
 
@@ -1242,3 +1246,212 @@ def test_router_plain_api_sync_import_and_usage_sync(client, monkeypatch):
     usage = client.get("/api/usage").json()
     assert usage["summary"]["active_sessions"] == 2
     assert usage["summary"]["bytes_in"] == 6144
+
+
+def test_v1_agent_isolation_and_prepaid_voucher_minting(client):
+    register_isp(client, "v1-agent-ug", "owner@v1agent.test", "+256700030001")
+    h = csrf(client)
+    with ris.db_conn() as conn:
+        tid = conn.execute("SELECT id FROM tenants WHERE slug='v1-agent-ug'").fetchone()["id"]
+        conn.execute("UPDATE tenants SET plan='Growth' WHERE id=?", (tid,))
+        conn.execute("UPDATE tenant_subscriptions SET plan_code='growth' WHERE tenant_id=?", (tid,))
+
+    pkg_id = client.post("/api/packages", headers=h, json={"name": "Daily 10K", "service_type": "hotspot", "price": 10000, "validity_hours": 24}).json()["id"]
+    u1 = client.post("/api/staff", headers=h, json={"full_name": "Agent One", "email": "a1@v1agent.test", "phone": "+256700030002", "role": "agent", "password": "AgentOnePassword!1"}).json()["id"]
+    u2 = client.post("/api/staff", headers=h, json={"full_name": "Agent Two", "email": "a2@v1agent.test", "phone": "+256700030003", "role": "agent", "password": "AgentTwoPassword!1"}).json()["id"]
+    ag1 = client.post("/api/agents", headers=h, json={"name": "Kiosk 1", "phone": "+256700030002", "commission_rate": 10, "user_id": u1}).json()["id"]
+    ag2 = client.post("/api/agents", headers=h, json={"name": "Kiosk 2", "phone": "+256700030003", "commission_rate": 10, "user_id": u2}).json()["id"]
+
+    # Unassigned voucher created by owner
+    owner_code = client.post("/api/vouchers/generate", headers=h, json={"package_id": pkg_id, "count": 1}).json()["codes"][0]
+    ag2_code = client.post("/api/vouchers/generate", headers=h, json={"package_id": pkg_id, "count": 1, "assigned_agent": ag2}).json()["codes"][0]
+    # Top up agent 1 with exactly 9,000 UGX (net cost of 1 x 10,000 @ 10% commission)
+    assert client.post(f"/api/agents/{ag1}/topup", headers=h, json={"kind": "credit", "amount_minor": 9000}).status_code == 200
+
+    # Sign in as Agent 1
+    client.post("/api/auth/logout", headers=h, json={})
+    h = csrf(client)
+    assert client.post("/api/auth/login", headers=h, json={"email": "a1@v1agent.test", "password": "AgentOnePassword!1", "tenant_slug": "v1-agent-ug"}).status_code == 200
+    h = csrf(client)
+
+    # Cannot see owner/agent2 vouchers or agent2 ledger
+    assert client.get("/api/vouchers").json()["items"] == []
+    assert [a["id"] for a in client.get("/api/agents").json()["items"]] == [ag1]
+    assert client.get(f"/api/agents/{ag2}/transactions").status_code == 403
+
+    # Minting 2 vouchers fails (needs 18,000 > 9,000)
+    assert client.post("/api/vouchers/generate", headers=h, json={"package_id": pkg_id, "count": 2}).status_code == 402
+
+    # Minting 1 voucher succeeds and deducts 9,000 UGX
+    minted = client.post("/api/vouchers/generate", headers=h, json={"package_id": pkg_id, "count": 1})
+    assert minted.status_code == 200 and minted.json()["prepaid_debit_minor"] == 9000
+    ag1_code = minted.json()["codes"][0]
+    assert [v["code"] for v in client.get("/api/vouchers").json()["items"]] == [ag1_code]
+    assert ag1_code != owner_code and ag1_code != ag2_code
+
+    # Redeeming the prepaid voucher must NOT double-credit commission
+    red = client.post("/api/public/portal/v1-agent-ug/redeem-voucher", headers=h, json={"code": ag1_code, "name": "Buyer"})
+    assert red.status_code == 200, red.text
+    with ris.db_conn() as conn:
+        bal = conn.execute("SELECT balance_minor FROM agents WHERE id=?", (ag1,)).fetchone()["balance_minor"]
+    assert bal == 0
+
+
+def test_v2_custom_domain_hijack_and_password_reset_ambiguity(client):
+    register_isp(client, "dom-one", "shared@domtest.test", "+256700030010")
+    h1 = csrf(client)
+    assert client.patch("/api/tenant/settings", headers=h1, json={"custom_domain": "localhost"}).status_code == 400
+    assert client.patch("/api/tenant/settings", headers=h1, json={"custom_domain": "portal.domone.ug"}).status_code == 200
+    client.post("/api/auth/logout", headers=h1, json={})
+
+    register_isp(client, "dom-two", "shared@domtest.test", "+256700030011")
+    h2 = csrf(client)
+    assert client.patch("/api/tenant/settings", headers=h2, json={"custom_domain": "PORTAL.DOMONE.UG"}).status_code == 409
+
+    # Password reset without tenant_slug is ambiguous across two tenants sharing email
+    amb = client.post("/api/auth/password-reset/start", headers=h2, json={"email": "SHARED@DOMTEST.TEST"})
+    assert amb.status_code == 400
+    spec = client.post("/api/auth/password-reset/start", headers=h2, json={"email": "SHARED@DOMTEST.TEST", "tenant_slug": "dom-two"})
+    assert spec.status_code == 200 and spec.json()["challenge_id"]
+
+
+def test_v3_sms_replay_provider_path_validation_and_webhook_dedupe(client, monkeypatch):
+    register_isp(client, "v3-wh-ug", "owner@v3wh.test", "+256700030020")
+    h = csrf(client)
+    assert client.put("/api/tenant/integrations/sms_forwarder", headers=h, json={"secrets": {"webhook_token": "tok-v3-secret-1234567890"}, "config": {}}).status_code == 200
+    pkg_id = client.get("/api/packages").json()["items"][0]["id"]
+    cid = client.post("/api/customers", headers=h, json={"name": "SMS Replay Sub", "phone": "+256772999111", "service_type": "hotspot", "package_id": pkg_id}).json()["id"]
+    inv1 = client.post("/api/invoices", headers=h, json={"customer_id": cid, "amount": 3000, "package_id": pkg_id}).json()["id"]
+    inv2 = client.post("/api/invoices", headers=h, json={"customer_id": cid, "amount": 3000, "package_id": pkg_id}).json()["id"]
+    with ris.db_conn() as conn:
+        tid = conn.execute("SELECT id FROM tenants WHERE slug='v3-wh-ug'").fetchone()["id"]
+        now = ris.now_iso()
+        conn.execute("INSERT INTO payments(id,tenant_id,customer_id,invoice_id,amount_minor,currency,provider,reference,status,created_at) VALUES('PAY-REP1',?,?,?,3000,'UGX','mtn_momo','RIS-REPLAY00001','pending',?)", (tid, cid, inv1, now))
+        conn.execute("INSERT INTO payments(id,tenant_id,customer_id,invoice_id,amount_minor,currency,provider,reference,status,created_at) VALUES('PAY-REP2',?,?,?,3000,'UGX','mtn_momo','RIS-REPLAY00002','pending',?)", (tid, cid, inv2, now))
+
+    sms_body = {"sender": "MTN MoMo", "message": "Received UGX 3,000 from 0772999111 TID: REPLAYTX999"}
+    r1 = client.post("/api/webhooks/sms/v3-wh-ug", headers={"X-Webhook-Token": "tok-v3-secret-1234567890"}, json=sms_body)
+    assert r1.status_code == 200 and r1.json()["matched"] is True
+    r2 = client.post("/api/webhooks/sms/v3-wh-ug", headers={"X-Webhook-Token": "tok-v3-secret-1234567890"}, json=sms_body)
+    assert r2.status_code == 200 and r2.json()["matched"] is False and r2.json().get("duplicate") is True
+
+    # Query param api_token rejected in production
+    monkeypatch.setattr(ris, "ENVIRONMENT", "production")
+    r_qp = client.post("/api/webhooks/sms/v3-wh-ug?api_token=tok-v3-secret-1234567890", json=sms_body)
+    assert r_qp.status_code == 401
+    monkeypatch.setattr(ris, "ENVIRONMENT", "development")
+
+    # Provider path injection blocked
+    from fastapi import HTTPException
+    try:
+        ris.validate_provider_id("../../banks/UG")
+        raise AssertionError("Should have rejected path traversal")
+    except HTTPException as exc:
+        assert exc.status_code == 400
+
+    # enqueue_webhook_job deduplicates queued jobs
+    with ris.db_conn() as conn:
+        j1 = ris.enqueue_webhook_job(conn, tid, "mtn_momo", {"reference_id": "REF-1"}, "timeout")
+        j2 = ris.enqueue_webhook_job(conn, tid, "mtn_momo", {"reference_id": "REF-1"}, "timeout")
+        assert j1 == j2
+
+
+def test_v4_body_limit_security_headers_and_portal_status_token(client):
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.headers.get("cross-origin-opener-policy") == "same-origin"
+    assert r.headers.get("cross-origin-resource-policy") == "same-origin"
+    assert "form-action" in (r.headers.get("content-security-policy") or "")
+
+    # Oversized payload rejected with 413
+    big = client.post("/api/auth/login", content="x" * (ris.MAX_BODY_BYTES + 10), headers={"Content-Type": "application/json"})
+    assert big.status_code == 413
+
+
+def test_v5_suspended_subscriber_blocked_and_multi_sub_expiry_safe(client):
+    register_isp(client, "v5-susp-ug", "owner@v5susp.test", "+256700030030")
+    h = csrf(client)
+    pkg_id = client.get("/api/packages").json()["items"][0]["id"]
+    code = client.post("/api/vouchers/generate", headers=h, json={"package_id": pkg_id, "count": 1}).json()["codes"][0]
+    cid = client.post("/api/customers", headers=h, json={"name": "Susp Sub", "phone": "+256700030031", "service_type": "hotspot", "package_id": pkg_id}).json()["id"]
+    client.post(f"/api/customers/{cid}/provision", headers=h, json={"package_id": pkg_id})
+
+    # Add one expired subscription and one newer active subscription -> worker must keep account active
+    with ris.db_conn() as conn:
+        tid = conn.execute("SELECT id FROM tenants WHERE slug='v5-susp-ug'").fetchone()["id"]
+        conn.execute("INSERT INTO subscriptions(id,tenant_id,customer_id,package_id,status,starts_at,expires_at,data_limit_mb,data_used_mb,created_at) VALUES('SUB-OLD',?,?,?,'active','2020-01-01T00:00:00+00:00','2020-01-02T00:00:00+00:00',0,0,'2020-01-01T00:00:00+00:00')", (tid, cid, pkg_id))
+        conn.execute("INSERT INTO subscriptions(id,tenant_id,customer_id,package_id,status,starts_at,expires_at,data_limit_mb,data_used_mb,created_at) VALUES('SUB-NEW',?,?,?,'active',?,'2099-01-01T00:00:00+00:00',0,0,?)", (tid, cid, pkg_id, ris.now_iso(), ris.now_iso()))
+    ris.process_maintenance_once()
+    with ris.db_conn() as conn:
+        na_status = conn.execute("SELECT status FROM network_accounts WHERE customer_id=?", (cid,)).fetchone()["status"]
+        old_status = conn.execute("SELECT status FROM subscriptions WHERE id='SUB-OLD'").fetchone()["status"]
+    assert old_status == "expired" and na_status == "active"
+
+    # Suspend customer -> repeat-phone public portal voucher & purchase rejected with 403
+    assert client.patch(f"/api/customers/{cid}", headers=h, json={"status": "suspended"}).status_code == 200
+    assert client.post("/api/public/portal/v5-susp-ug/redeem-voucher", headers=h, json={"code": code, "name": "Susp Sub", "phone": "+256700030031"}).status_code == 403
+    assert client.post("/api/public/portal/v5-susp-ug/purchase", headers=h, json={"package_id": pkg_id, "name": "Susp Sub", "phone": "+256700030031"}).status_code == 403
+
+
+def test_v6_coa_auth_check_migrations_refund_recon_and_totp_mfa(client):
+    import socket
+    from unittest.mock import patch
+    import migrations_runner
+
+    # Spoofed all-zero CoA Disconnect-ACK must be rejected
+    class SpoofSock:
+        def settimeout(self, timeout): pass
+        def sendto(self, data, addr): pass
+        def recvfrom(self, size): return b"\x29\x01\x00\x14" + b"\x00" * 16, ("192.0.2.1", 1700)
+        def close(self): pass
+
+    with patch.object(socket, "socket", lambda *a, **kw: SpoofSock()):
+        assert ris.send_radius_disconnect("192.0.2.1", "CoA!Secret", "user1", retries=1) is False
+
+    # Versioned migrations runner is idempotent
+    with ris.db_conn() as conn:
+        assert migrations_runner.run_migrations(conn, is_postgres=False) == []
+        statuses = {m["version"]: m["applied"] for m in migrations_runner.migration_status(conn)}
+        assert statuses["001_v120_baseline"] and statuses["002_v130_security_mfa_refunds"]
+
+    # Refunds & Reconciliation
+    register_isp(client, "v6-mfa-ug", "owner@v6mfa.test", "+256700030040")
+    h = csrf(client)
+    pkg_id = client.get("/api/packages").json()["items"][0]["id"]
+    cid = client.post("/api/customers", headers=h, json={"name": "Refund Sub", "phone": "+256700030041", "service_type": "hotspot", "package_id": pkg_id}).json()["id"]
+    inv = client.post("/api/invoices", headers=h, json={"customer_id": cid, "amount": 5000, "package_id": pkg_id}).json()["id"]
+    paid = client.post(f"/api/invoices/{inv}/pay", headers=h, json={"provider": "cash"}).json()
+    pay_id = paid["payment_id"]
+    rec1 = client.get("/api/payments/reconciliation").json()
+    assert rec1["totals"]["paid_minor"] == 5000
+    ref = client.post(f"/api/payments/{pay_id}/refund", headers=h, json={"reason": "Customer requested cancellation"})
+    assert ref.status_code == 200 and ref.json()["status"] == "refunded"
+    rec2 = client.get("/api/payments/reconciliation").json()
+    assert rec2["totals"]["refunded_minor"] == 5000 and rec2["totals"]["paid_minor"] == 0
+
+    # TOTP MFA setup -> enable -> login requires code -> replay rejected -> disable
+    setup = client.post("/api/auth/mfa/setup", headers=h, json={})
+    assert setup.status_code == 200 and setup.json()["secret"]
+    secret = setup.json()["secret"]
+    import time
+    step = int(time.time() // 30)
+    code_now = ris.totp_code_at(secret, step)
+    assert client.post("/api/auth/mfa/enable", headers=h, json={"code": code_now}).status_code == 200
+
+    client.post("/api/auth/logout", headers=h, json={})
+    h = csrf(client)
+    step1 = client.post("/api/auth/login", headers=h, json={"email": "owner@v6mfa.test", "password": "Test!Passphrase2026", "tenant_slug": "v6-mfa-ug"})
+    assert step1.status_code == 200 and step1.json().get("mfa_required") is True
+    # Replaying the exact code used at enable must fail
+    assert client.post("/api/auth/login", headers=h, json={"email": "owner@v6mfa.test", "password": "Test!Passphrase2026", "tenant_slug": "v6-mfa-ug", "totp_code": code_now}).status_code == 401
+    # Next step code succeeds
+    next_code = ris.totp_code_at(secret, step + 1)
+    step2 = client.post("/api/auth/login", headers=h, json={"email": "owner@v6mfa.test", "password": "Test!Passphrase2026", "tenant_slug": "v6-mfa-ug", "totp_code": next_code})
+    assert step2.status_code == 200 and step2.json()["user"]["mfa_enabled"] is True
+
+    h = csrf(client)
+    # Disable using a valid future window isn't needed if we advance last_step check cleanly: reset step directly for deterministic test
+    with ris.db_conn() as conn:
+        conn.execute("UPDATE users SET mfa_last_step=? WHERE email='owner@v6mfa.test'", (step - 5,))
+    dis = client.post("/api/auth/mfa/disable", headers=h, json={"password": "Test!Passphrase2026", "code": code_now})
+    assert dis.status_code == 200 and dis.json()["mfa_enabled"] is False

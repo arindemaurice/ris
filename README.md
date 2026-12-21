@@ -11,6 +11,16 @@ RIS is built to replace fragmented spreadsheets, manual router edits, and discon
 - **Multi-Tenant SaaS & Reseller Scale:** Isolate each ISP in its own workspace with role-based staff permissions, agent/reseller commission tracking, a customer self-service portal, and a built-in SaaS subscription engine (plans, trials, grace windows, and dunning).
 - **Security-First Engineering:** Protect tenant credentials with at-rest Fernet encryption, dual-channel OTP onboarding, CSRF/CSP/rate-limit defenses, SSRF host validation, and a clear roadmap to PostgreSQL Row-Level Security (RLS) and full production observability.
 
+Release **v1.3.0** resolves all findings from the v1.3.0 internal penetration test (GitHub Issues **#17–#22**) and delivers the remaining application-layer milestones from Issues **#12, #13, and #14**:
+
+- **Agent Isolation & Prepaid Minting (#17):** Agents can only view their own vouchers/ledgers and prepay net voucher batch cost (`gross - commission`) atomically with no duplicate commission credit.
+- **Custom Domain & Password Reset Hardening (#18):** Unique case-insensitive `tenants.custom_domain` index blocking reserved platform hosts; unambiguous multi-tenant password reset and production protection against email-only privileged resets.
+- **Webhook & Replay Defense (#19):** Atomic SMS `tx_id` replay deduplication, header-only tokens in production, `validate_provider_id()` path validation, webhook rate limits, and retry-queue deduplication.
+- **DoS Limit, Headers & Portal Token Wiring (#20):** Streaming request body cap (`RIS_MAX_BODY_BYTES`, HTTP 413), HSTS/COOP/CORP/CSP `form-action`, opt-in `RIS_TRUST_PROXY_HEADERS`, and `status_token` passed during public captive-portal MoMo/Airtel verification.
+- **Suspension Enforcement & Multi-Sub Expiry (#21):** Blocks suspended/archived subscribers from self-reactivating via portal flows and keeps network accounts active if another unexpired subscription exists.
+- **Non-Root Container, Automatic RLS, CSV Safety & CoA Verification (#22, #12, #14):** Runs Docker as UID 10001 (`ris`), binds PostgreSQL RLS GUCs automatically via `ContextVar`, adds `backend/migrations_runner.py`, sanitizes CSV exports, and verifies RFC 5176 MD5 Response Authenticators with retries.
+- **Refunds, Reconciliation & TOTP MFA (#13, #14):** Added `POST /api/payments/{id}/refund`, `GET /api/payments/reconciliation`, and RFC 6238 TOTP MFA endpoints and UI (`/api/auth/mfa/{setup,enable,disable}`).
+
 Release **v1.2.0** builds on v1.1.0 to make every user-facing workflow end-to-end functional inside a strict CSP (`script-src 'self'`) UI with zero browser `prompt`/`confirm`/`alert` dialogs. Key additions in v1.2.0:
 
 - **Self-Service OTP Password Recovery & Staff Password Reset:** `POST /api/auth/password-reset/start`, `POST /api/auth/password-reset/verify` (dual-OTP when phone is present, email-only otherwise), and `POST /api/staff/{id}/reset-password` (revoking old sessions).

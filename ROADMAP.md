@@ -46,6 +46,9 @@ RIS aims to be the complete operational backbone for independent ISPs, WISPs, an
   - RouterOS `use_ssl` toggle (`8729` SSL vs `8728` VPN/LAN plain API), bulk `/sync-subscribers` & `/import-subscribers`, and active Hotspot/PPPoE session ingestion inside `/api/usage/sync`.
   - Complete CSP-clean in-app modal/toast UX (zero `prompt`/`confirm`/`alert`), **Usage & sessions** and **Audit log** views, agent ledger modal, custom-domain auto-detection, live MoMo polling, and MikroTik `link-login-only` Wi-Fi connect form.
   - Updated Windows launchers (`start_windows.ps1`, `run_all_windows.bat`) and live HTTP smoke verification.
+- [x] **v1.3.0 Security Penetration Test Remediation & Core Milestones (#12, #13, #14, #17–#22):**
+  - Fixed V1–V6 (#17–#22): agent voucher/ledger BOLA & prepaid minting, custom-domain hijack & password-reset ambiguity, SMS replay & provider path validation & webhook rate limits, body-size DoS limit & HSTS/COOP/CORP & `status_token` wiring, suspended subscriber bypass & multi-subscription safe expiry, non-root Dockerfile, automatic PostgreSQL RLS `ContextVar`, CSV formula neutralization, and RFC 5176 CoA MD5 Response Authenticator verification.
+  - Added versioned migration runner (`backend/migrations_runner.py`), extended RLS policies (`otp_challenges`, `platform_payments`), payment refunds & reconciliation report (`POST /api/payments/{id}/refund`, `GET /api/payments/reconciliation`), and RFC 6238 TOTP MFA (`/api/auth/mfa/{setup,enable,disable}`).
 
 ---
 

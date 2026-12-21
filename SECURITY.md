@@ -17,4 +17,14 @@ Do not publish passwords, API keys, router credentials, customer information or 
 
 ## Scope
 
-RIS v1.1.0 includes application-layer hardening (strict `script-src 'self'` CSP, DNS-rebinding & IPv4-mapped IPv6 SSRF checks, finite numeric validation, role-checked atomic payment settlement, cross-tenant RADIUS `nas`/username isolation, OTP rate limiting, and session/challenge pruning) plus PostgreSQL RLS SQL templates (`backend/migrations/001_postgresql_rls.sql`). It is not a substitute for an independent third-party penetration test or live hardware/payment certification. See `CODE-AUDIT-AND-ROADMAP.md` for known gaps and required validation.
+RIS v1.3.0 includes comprehensive application- and database-layer hardening:
+
+- **V1 (#17):** Agent voucher/ledger BOLA isolation and atomic prepaid wallet deduction without double-crediting commission.
+- **V2 (#18):** Unique case-insensitive `custom_domain` enforcement (blocking reserved platform hosts) and unambiguous multi-tenant password reset (blocking single-channel reset for privileged roles in production).
+- **V3 (#19):** SMS webhook transaction replay protection (`webhook_events`), header-only tokens in production, recency-bounded phone+amount matching, strict `validate_provider_id()` path-segment validation, rate limiting across all webhooks, and retry-queue deduplication.
+- **V4 (#20):** Request body size limit (`RIS_MAX_BODY_BYTES`, HTTP 413), HSTS/COOP/CORP headers, CSP `form-action`, opt-in trusted proxy `X-Forwarded-For` parsing (`RIS_TRUST_PROXY_HEADERS`), and `status_token` wiring on public captive-portal verification.
+- **V5 (#21):** Suspended/archived subscriber self-reactivation blocked across portal voucher/purchase/checkout/verify flows, and multi-subscription safe expiry in the maintenance worker.
+- **V6 (#22):** Non-root Docker container (`ris`, UID 10001), automatic PostgreSQL RLS session context (`rls_scope` + `ContextVar`) plus RLS policies on `otp_challenges` and `platform_payments`, CSV formula neutralization (`csvCell`), and RFC 5176 MD5 Response Authenticator verification with retries in `send_radius_disconnect()`.
+- **Roadmap Security & Operations (#12, #13, #14):** Versioned idempotent schema migration runner (`backend/migrations_runner.py`), payment refunds (`POST /api/payments/{id}/refund`) and reconciliation report (`GET /api/payments/reconciliation`), and RFC 6238 TOTP MFA (`/api/auth/mfa/{setup,enable,disable}`).
+
+This release does not replace live hardware/payment merchant certification or an independent third-party penetration test. See `CODE-AUDIT-AND-ROADMAP.md` for deployment verification steps.

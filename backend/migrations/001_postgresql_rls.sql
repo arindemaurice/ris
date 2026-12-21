@@ -150,3 +150,48 @@ BEGIN
     END IF;
 END
 $$;
+
+-- Additional RLS policies for otp_challenges and platform_payments (v1.3.0 / V6)
+DO $$
+BEGIN
+    IF to_regclass('public.otp_challenges') IS NOT NULL THEN
+        ALTER TABLE public.otp_challenges ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE public.otp_challenges FORCE ROW LEVEL SECURITY;
+        DROP POLICY IF EXISTS otp_challenges_tenant_policy ON public.otp_challenges;
+        CREATE POLICY otp_challenges_tenant_policy ON public.otp_challenges
+            USING (
+                current_setting('app.is_platform_admin', true) = 'true'
+                OR tenant_id IS NULL
+                OR tenant_id = current_setting('app.current_tenant_id', true)
+            )
+            WITH CHECK (
+                current_setting('app.is_platform_admin', true) = 'true'
+                OR tenant_id IS NULL
+                OR tenant_id = current_setting('app.current_tenant_id', true)
+            );
+    END IF;
+
+    IF to_regclass('public.platform_payments') IS NOT NULL THEN
+        ALTER TABLE public.platform_payments ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE public.platform_payments FORCE ROW LEVEL SECURITY;
+        DROP POLICY IF EXISTS platform_payments_tenant_policy ON public.platform_payments;
+        CREATE POLICY platform_payments_tenant_policy ON public.platform_payments
+            USING (
+                current_setting('app.is_platform_admin', true) = 'true'
+                OR EXISTS (
+                    SELECT 1 FROM public.platform_invoices pi
+                    WHERE pi.id = platform_payments.invoice_id
+                      AND pi.tenant_id = current_setting('app.current_tenant_id', true)
+                )
+            )
+            WITH CHECK (
+                current_setting('app.is_platform_admin', true) = 'true'
+                OR EXISTS (
+                    SELECT 1 FROM public.platform_invoices pi
+                    WHERE pi.id = platform_payments.invoice_id
+                      AND pi.tenant_id = current_setting('app.current_tenant_id', true)
+                )
+            );
+    END IF;
+END
+$$;
